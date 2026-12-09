@@ -1,0 +1,25 @@
+# Secrets & credentials (CRITICAL — never commit)
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# Virtual environment & Python cache
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Daily runtime data, scrip masters, logs, and PDF reports
+cache/
+data/
+logs/
+reports/
+*.log
+
+# OS / Editor files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
