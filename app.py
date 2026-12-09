@@ -513,69 +513,81 @@ def _render_strategy_legs_table(legs: List[Dict[str, Any]]) -> None:
 
 def _compute_window_pnl_rows(legs: List[Dict[str, Any]], snap: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Compute separate P/L rows for Hedge (Win 0) and each Straddle Window (1..N)."""
-    idx_name = snap.get("active_index", "")
-    if idx_name not in INDEX_CONFIGS:
-        idx_name = str(legs[0].get("index_name", "NIFTY")) if legs else "NIFTY"
-    cfg = INDEX_CONFIGS.get(idx_name, INDEX_CONFIGS["NIFTY"])
+    active_list = [idx for idx in (snap.get("active_indices") or []) if idx in INDEX_CONFIGS]
+    traded_list = [
+        str(l.get("index_name", "")).upper()
+        for l in legs
+        if str(l.get("index_name", "")).upper() in INDEX_CONFIGS
+    ]
+    target_indices = [idx for idx in ("NIFTY", "SENSEX") if idx in set(active_list + traded_list)]
+    if not target_indices:
+        single = snap.get("active_index", "")
+        target_indices = [single] if single in INDEX_CONFIGS else ["NIFTY"]
+    multi_index = len(target_indices) > 1
 
     now_t = datetime.now(IST).time()
     entered = set(snap.get("entered_windows", []))
     completed = set(snap.get("completed_windows", []))
-    locked_out = cfg.name == "SENSEX" and bool(snap.get("sensex_locked_out"))
-
-    def _window_stats(win_idx: int) -> Tuple[float, float, float, bool]:
-        win_legs = [l for l in legs if int(l.get("window_index", -1)) == win_idx and l.get("index_name") == cfg.name]
-        if not win_legs:
-            return 0.0, 0.0, 0.0, False
-        ce = round(sum(float(l.get("mtm", 0.0)) for l in win_legs if str(l.get("option_type", "")).upper() == "CE"), 2)
-        pe = round(sum(float(l.get("mtm", 0.0)) for l in win_legs if str(l.get("option_type", "")).upper() == "PE"), 2)
-        return ce, pe, round(ce + pe, 2), True
-
     rows: List[Dict[str, Any]] = []
-    h_ce, h_pe, h_tot, h_has = _window_stats(0)
-    h_status = (
-        "EXITED"
-        if snap.get("exited_hedges", {}).get(cfg.name)
-        else ("ACTIVE" if snap.get("entered_hedges", {}).get(cfg.name) else ("LOCKED_OUT" if locked_out else "UPCOMING"))
-    )
-    rows.append(
-        {
-            "win_index": 0,
-            "label": f"{cfg.name} Hedge (Win #0)",
-            "time_slot": f"{cfg.hedge_entry.strftime('%H:%M')} - {cfg.hedge_exit.strftime('%H:%M')}",
-            "ce_pnl": h_ce,
-            "pe_pnl": h_pe,
-            "total_pnl": h_tot,
-            "has_trades": h_has,
-            "status": h_status,
-        }
-    )
 
-    for w in cfg.windows:
-        key = f"{cfg.name}_{w.index}"
-        if key in completed:
-            status = "COMPLETED"
-        elif key in entered:
-            status = "ACTIVE"
-        elif locked_out:
-            status = "LOCKED_OUT"
-        elif now_t >= w.end:
-            status = "MISSED / PAST"
-        else:
-            status = "UPCOMING"
-        ce, pe, tot, has_tr = _window_stats(w.index)
+    for idx_name in target_indices:
+        cfg = INDEX_CONFIGS[idx_name]
+        locked_out = cfg.name == "SENSEX" and bool(snap.get("sensex_locked_out"))
+
+        def _window_stats(win_idx: int, cur_idx: str = cfg.name) -> Tuple[float, float, float, bool]:
+            win_legs = [
+                l for l in legs if int(l.get("window_index", -1)) == win_idx and l.get("index_name") == cur_idx
+            ]
+            if not win_legs:
+                return 0.0, 0.0, 0.0, False
+            ce = round(sum(float(l.get("mtm", 0.0)) for l in win_legs if str(l.get("option_type", "")).upper() == "CE"), 2)
+            pe = round(sum(float(l.get("mtm", 0.0)) for l in win_legs if str(l.get("option_type", "")).upper() == "PE"), 2)
+            return ce, pe, round(ce + pe, 2), True
+
+        h_ce, h_pe, h_tot, h_has = _window_stats(0)
+        h_status = (
+            "EXITED"
+            if snap.get("exited_hedges", {}).get(cfg.name)
+            else ("ACTIVE" if snap.get("entered_hedges", {}).get(cfg.name) else ("LOCKED_OUT" if locked_out else "UPCOMING"))
+        )
         rows.append(
             {
-                "win_index": w.index,
-                "label": f"Window #{w.index}",
-                "time_slot": w.label,
-                "ce_pnl": ce,
-                "pe_pnl": pe,
-                "total_pnl": tot,
-                "has_trades": has_tr,
-                "status": status,
+                "win_index": 0,
+                "label": f"{cfg.name} Hedge (Win #0)",
+                "time_slot": f"{cfg.hedge_entry.strftime('%H:%M')} - {cfg.hedge_exit.strftime('%H:%M')}",
+                "ce_pnl": h_ce,
+                "pe_pnl": h_pe,
+                "total_pnl": h_tot,
+                "has_trades": h_has,
+                "status": h_status,
             }
         )
+
+        for w in cfg.windows:
+            key = f"{cfg.name}_{w.index}"
+            if key in completed:
+                status = "COMPLETED"
+            elif key in entered:
+                status = "ACTIVE"
+            elif locked_out:
+                status = "LOCKED_OUT"
+            elif now_t >= w.end:
+                status = "MISSED / PAST"
+            else:
+                status = "UPCOMING"
+            ce, pe, tot, has_tr = _window_stats(w.index)
+            rows.append(
+                {
+                    "win_index": w.index,
+                    "label": f"{cfg.name} Window #{w.index}" if multi_index else f"Window #{w.index}",
+                    "time_slot": w.label,
+                    "ce_pnl": ce,
+                    "pe_pnl": pe,
+                    "total_pnl": tot,
+                    "has_trades": has_tr,
+                    "status": status,
+                }
+            )
     return rows
 
 
@@ -1413,6 +1425,19 @@ def _render_sidebar() -> Tuple[bool, str]:
     else:
         engine.settings.trade_mode = "PAPER"
 
+    strategy_choices = ["AUTO", "NIFTY", "SENSEX", "BOTH"]
+    cur_strat = str(getattr(engine.settings, "strategy_indices", "AUTO") or "AUTO").upper()
+    if cur_strat not in strategy_choices:
+        cur_strat = "AUTO"
+    engine.settings.strategy_indices = st.sidebar.radio(
+        "Active Strategy",
+        options=strategy_choices,
+        index=strategy_choices.index(cur_strat),
+        horizontal=True,
+        key="sidebar_active_strategy",
+        help="AUTO follows config.py active_weekdays; NIFTY / SENSEX / BOTH runs the chosen strategy on weekdays (Mon–Fri).",
+    )
+
     engine.settings.product_type = st.sidebar.selectbox(
         "Product Type",
         options=["MIS", "NRML"],
@@ -1519,11 +1544,15 @@ def _render_sidebar() -> Tuple[bool, str]:
             "Use Simulated Feed if Kotak Disconnected (Paper Only)",
             value=engine.settings.simulated_market_fallback,
         )
+        ov_choices = ["AUTO", "NIFTY", "SENSEX", "BOTH"]
+        cur_ov = str(engine.settings.override_active_index or "AUTO").upper()
+        if cur_ov not in ov_choices:
+            cur_ov = "AUTO"
         engine.settings.override_active_index = st.selectbox(
             "Override Active Day (Paper Only)",
-            options=["AUTO", "NIFTY", "SENSEX"],
-            index=["AUTO", "NIFTY", "SENSEX"].index(engine.settings.override_active_index),
-            help="AUTO runs Nifty on Fri/Mon/Tue and Sensex on Wed/Thu.",
+            options=ov_choices,
+            index=ov_choices.index(cur_ov),
+            help="Use on weekends in Paper mode; leave AUTO to follow the Active Strategy toggle.",
         )
 
     # 3. Engine Controls

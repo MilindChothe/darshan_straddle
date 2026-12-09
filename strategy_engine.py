@@ -308,17 +308,30 @@ class StraddleEngine:
     # ------------------------------------------------------------------
     # Market Data & Strategy Evaluation
     # ------------------------------------------------------------------
-    def get_active_index_for_today(self, now: Optional[datetime] = None) -> Optional[IndexStrategyConfig]:
-        """Return NIFTY on Fri/Mon/Tue, SENSEX on Wed/Thu (or override in PAPER testing)."""
+    def get_active_indices_for_today(self, now: Optional[datetime] = None) -> List[IndexStrategyConfig]:
+        """Return active IndexStrategyConfig list for today per strategy toggle & weekday schedule."""
         dt = now or datetime.now(IST)
-        if self.settings.trade_mode == "PAPER" and self.settings.override_active_index in INDEX_CONFIGS:
-            return INDEX_CONFIGS[self.settings.override_active_index]
-
         wd = dt.weekday()
-        for cfg in INDEX_CONFIGS.values():
-            if wd in cfg.active_weekdays:
-                return cfg
-        return None
+
+        if self.settings.trade_mode == "PAPER":
+            ov = str(self.settings.override_active_index or "AUTO").upper()
+            if ov == "BOTH":
+                return [INDEX_CONFIGS["NIFTY"], INDEX_CONFIGS["SENSEX"]]
+            if ov in INDEX_CONFIGS:
+                return [INDEX_CONFIGS[ov]]
+
+        mode = str(getattr(self.settings, "strategy_indices", "AUTO") or "AUTO").upper()
+        if mode == "BOTH":
+            return [INDEX_CONFIGS["NIFTY"], INDEX_CONFIGS["SENSEX"]] if wd < 5 else []
+        if mode in INDEX_CONFIGS:
+            return [INDEX_CONFIGS[mode]] if wd < 5 else []
+
+        return [cfg for cfg in INDEX_CONFIGS.values() if wd in cfg.active_weekdays]
+
+    def get_active_index_for_today(self, now: Optional[datetime] = None) -> Optional[IndexStrategyConfig]:
+        """Return the primary active index config for today (or None on weekends)."""
+        active = self.get_active_indices_for_today(now)
+        return active[0] if active else None
 
     def refresh_market_quotes(self) -> Dict[str, float]:
         """Fetch Nifty & Sensex live LTPs from Kotak Neo or simulated fallback."""
@@ -361,21 +374,21 @@ class StraddleEngine:
                 self.last_error = "LIVE mode requires active Kotak Neo login."
                 return
 
-            cfg = self.get_active_index_for_today(now)
-            if cfg is None:
+            active_cfgs = self.get_active_indices_for_today(now)
+            if not active_cfgs:
                 self._record_mtm_mark(now)
                 self._save_state()
                 return
 
-            spot = self.market_ltps.get(cfg.name, 0.0)
-            if spot <= 0:
-                self._record_mtm_mark(now)
-                self._save_state()
-                return
-
-            self._evaluate_index_schedule(cfg, spot, now)
-            if cfg.lock_trail_enabled:
-                self._evaluate_sensex_lock_and_trail(cfg, now)
+            for cfg in active_cfgs:
+                spot = self.market_ltps.get(cfg.name, 0.0)
+                if spot <= 0:
+                    continue
+                self._evaluate_index_schedule(cfg, spot, now)
+                if self._halted_by_auth:
+                    break
+                if cfg.lock_trail_enabled:
+                    self._evaluate_sensex_lock_and_trail(cfg, now)
 
             self._record_mtm_mark(now)
             self._save_state()
@@ -1543,7 +1556,8 @@ class StraddleEngine:
         """Thread-safe snapshot for Streamlit UI rendering."""
         with self._lock:
             now = datetime.now(IST)
-            active_cfg = self.get_active_index_for_today(now)
+            active_cfgs = self.get_active_indices_for_today(now)
+            active_names = [c.name for c in active_cfgs]
             nifty_ltp = self.market_ltps.get("NIFTY", 0.0)
             sensex_ltp = self.market_ltps.get("SENSEX", 0.0)
             public_ip, ip_source = self.kotak.get_public_ip(force=False)
@@ -1553,7 +1567,9 @@ class StraddleEngine:
             return {
                 "now_ist": now.strftime("%Y-%m-%d %H:%M:%S IST"),
                 "weekday": now.strftime("%A"),
-                "active_index": active_cfg.name if active_cfg else "NONE (Weekend)",
+                "active_index": " + ".join(active_names) if active_names else "NONE (Weekend)",
+                "active_indices": active_names,
+                "strategy_indices": str(getattr(self.settings, "strategy_indices", "AUTO") or "AUTO").upper(),
                 "running": self.running,
                 "trade_mode": self.settings.trade_mode,
                 "kotak_logged_in": self.kotak.is_logged_in,

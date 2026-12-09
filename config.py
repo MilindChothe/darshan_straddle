@@ -68,7 +68,7 @@ NIFTY_CONFIG = IndexStrategyConfig(
     underlying_symbol="NIFTY",
     strike_step=50,
     default_lot_size=65,
-    active_weekdays=(4, 0, 1, 2, 3),  # Fri, Mon, Tue (4, 0, 1)
+    active_weekdays=(4, 0, 1),  # Fri, Mon, Tue (4, 0, 1)
     hedge_entry=time(9, 16),
     hedge_exit=time(15, 17),
     hedge_mode_default=os.getenv("NIFTY_HEDGE_MODE", "STRIKE_OFFSET").upper(),
@@ -94,7 +94,7 @@ SENSEX_CONFIG = IndexStrategyConfig(
     underlying_symbol="SENSEX",
     strike_step=100,
     default_lot_size=20,
-    active_weekdays=(4, 0, 1, 2, 3),  # Wed, Thu (2, 3)
+    active_weekdays=(2, 3),  # Wed, Thu (2, 3)
     hedge_entry=time(9, 16),
     hedge_exit=time(15, 17),
     hedge_mode_default=os.getenv("SENSEX_HEDGE_MODE", "PREMIUM").upper(),
@@ -138,7 +138,8 @@ class RuntimeSettings:
     sensex_hedge_value: float = SENSEX_CONFIG.hedge_value_default
     sensex_lock_step: float = SENSEX_CONFIG.lock_step_inr
     sensex_lock_amount: float = SENSEX_CONFIG.lock_amount_inr
-    override_active_index: str = "AUTO"  # AUTO | NIFTY | SENSEX
+    strategy_indices: str = os.getenv("ACTIVE_STRATEGY", "AUTO").upper()  # AUTO | NIFTY | SENSEX | BOTH
+    override_active_index: str = "AUTO"  # AUTO | NIFTY | SENSEX | BOTH (Paper Weekend Helper)
     simulated_market_fallback: bool = True
 
 
