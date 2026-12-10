@@ -785,22 +785,31 @@ def _browse_pdf_save_path() -> None:
 
 @st.dialog("📄 Save PDF Report", width="medium")
 def _show_save_pdf_dialog(snap: Dict[str, Any]) -> None:
-    """Modal dialog letting the user enter or browse where to save the PDF report."""
-    st.caption("Enter or edit the file path below, or click **Browse...** to pick a folder & filename.")
-    p_col, b_col = st.columns([4.2, 1.3])
-    with p_col:
+    """Modal dialog letting the user download to PC or save a copy on the server."""
+    has_local_gui = (os.name == "nt") or bool(os.environ.get("DISPLAY"))
+    if has_local_gui:
+        st.caption("Enter or edit the file path below, click **Browse...**, or click **Download to PC**.")
+        p_col, b_col = st.columns([4.2, 1.3])
+        with p_col:
+            chosen_path = st.text_input(
+                "Save PDF to Path",
+                key="pdf_dialog_path",
+                placeholder=str(REPORTS_DIR / "darshan_straddle.pdf"),
+            )
+        with b_col:
+            st.markdown("<div style='height: 26px;'></div>", unsafe_allow_html=True)
+            st.button(
+                "📂 Browse...",
+                key="pdf_dialog_browse_btn",
+                on_click=_browse_pdf_save_path,
+                width="stretch",
+            )
+    else:
+        st.info("Running on cloud server: use **⬇️ Download to PC** below to save directly onto your computer.")
         chosen_path = st.text_input(
-            "Save PDF to Path",
+            "Server Save Path (Optional)",
             key="pdf_dialog_path",
             placeholder=str(REPORTS_DIR / "darshan_straddle.pdf"),
-        )
-    with b_col:
-        st.markdown("<div style='height: 26px;'></div>", unsafe_allow_html=True)
-        st.button(
-            "📂 Browse...",
-            key="pdf_dialog_browse_btn",
-            on_click=_browse_pdf_save_path,
-            width="stretch",
         )
 
     win_rows = _compute_window_pnl_rows(snap["legs"], snap)
@@ -830,7 +839,7 @@ def _show_save_pdf_dialog(snap: Dict[str, Any]) -> None:
                 st.error(f"Could not save PDF: {exc}")
     with a2:
         st.download_button(
-            label="⬇️ Download Copy",
+            label="⬇️ Download to PC",
             data=pdf_bytes,
             file_name=dl_name,
             mime="application/pdf",
@@ -1929,7 +1938,7 @@ def _render_live_dashboard(is_dark: bool = True) -> None:
             st.progress(progress, text=f"Progress to next ₹{step:,.0f} milestone: ₹{max(0.0, peak):,.0f} / ₹{next_target:,.0f}")
 
         st.divider()
-        leg_hdr_col, csv_btn_col, pdf_btn_col = st.columns([5, 1.5, 1.5])
+        leg_hdr_col, csv_btn_col, pdf_dl_col, pdf_btn_col = st.columns([4.4, 1.4, 1.4, 1.4])
         with leg_hdr_col:
             st.subheader("📋 Strategy Legs (Hedges & ATM Straddles)")
         with csv_btn_col:
@@ -1942,13 +1951,31 @@ def _render_live_dashboard(is_dark: bool = True) -> None:
                     key="download_legs_csv",
                     width="stretch",
                 )
+        with pdf_dl_col:
+            st.download_button(
+                label="📥 Download PDF",
+                data=lambda: generate_dashboard_pdf(snap, _compute_window_pnl_rows(snap["legs"], snap)),
+                file_name=f"darshan_straddle_{datetime.now(IST).strftime('%Y-%m-%d_%H%M%S')}.pdf",
+                mime="application/pdf",
+                key="download_dashboard_pdf_btn",
+                width="stretch",
+            )
         with pdf_btn_col:
             if st.button("📄 Save as PDF", key="save_dashboard_pdf_btn", width="stretch"):
                 default_name = f"darshan_straddle_{datetime.now(IST).strftime('%Y-%m-%d_%H%M%S')}.pdf"
                 st.session_state["pdf_dialog_path"] = str(REPORTS_DIR / default_name)
                 _show_save_pdf_dialog(snap)
         if st.session_state.get("last_saved_pdf"):
-            st.success(f"PDF saved to: `{st.session_state['last_saved_pdf']}`")
+            saved_p = Path(str(st.session_state["last_saved_pdf"]))
+            st.success(f"PDF saved to: `{saved_p}`")
+            if saved_p.exists() and saved_p.is_file():
+                st.download_button(
+                    label=f"⬇️ Download {saved_p.name} to PC",
+                    data=saved_p.read_bytes(),
+                    file_name=saved_p.name,
+                    mime="application/pdf",
+                    key="download_last_saved_pdf_btn",
+                )
         if snap["legs"]:
             _render_strategy_legs_table(snap["legs"])
         else:
