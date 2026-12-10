@@ -6,8 +6,11 @@ import csv
 import html
 import io
 import os
+import subprocess
+import sys
 import urllib.parse
 from datetime import date, datetime
+from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
 import altair as alt
@@ -420,18 +423,18 @@ def _fmt_mtm_html(value: float) -> str:
     return '<span class="ds-neutral">₹0.00</span>'
 
 
-def _render_strategy_legs_table(legs: List[Dict[str, Any]]) -> None:
-    """Render Strategy Legs HTML table with Exit Time, Call/Put colors, and Total MTM footer."""
-    call_mtm = round(sum(float(l.get("mtm", 0.0)) for l in legs if l.get("option_type") == "CE"), 2)
-    put_mtm = round(sum(float(l.get("mtm", 0.0)) for l in legs if l.get("option_type") == "PE"), 2)
-    total_mtm = round(sum(float(l.get("mtm", 0.0)) for l in legs), 2)
+def _render_single_legs_table(sub_legs: List[Dict[str, Any]], index_name: str = "") -> None:
+    """Render one index's Strategy Legs HTML table with Exit Time, Call/Put colors, and Total MTM footer."""
+    call_mtm = round(sum(float(l.get("mtm", 0.0)) for l in sub_legs if l.get("option_type") == "CE"), 2)
+    put_mtm = round(sum(float(l.get("mtm", 0.0)) for l in sub_legs if l.get("option_type") == "PE"), 2)
+    total_mtm = round(sum(float(l.get("mtm", 0.0)) for l in sub_legs), 2)
 
     rows_html: List[str] = []
     group_keys = [
         (str(leg.get("index_name", "")), str(leg.get("role", "")), int(leg.get("window_index", 0)))
-        for leg in legs
+        for leg in sub_legs
     ]
-    for idx, leg in enumerate(legs):
+    for idx, leg in enumerate(sub_legs):
         opt_type = str(leg.get("option_type", "")).upper()
         is_ce = opt_type == "CE"
         pill_cls = "ds-pill-ce" if is_ce else "ds-pill-pe"
@@ -453,7 +456,7 @@ def _render_strategy_legs_table(legs: List[Dict[str, Any]]) -> None:
 
         cur_key = group_keys[idx]
         is_first = idx == 0 or group_keys[idx - 1] != cur_key
-        is_last = idx == len(legs) - 1 or group_keys[idx + 1] != cur_key
+        is_last = idx == len(sub_legs) - 1 or group_keys[idx + 1] != cur_key
         if is_first:
             rows_html.append('<tr class="ds-grp-gap"><td colspan="17"></td></tr>')
 
@@ -484,9 +487,10 @@ def _render_strategy_legs_table(legs: List[Dict[str, Any]]) -> None:
             f"<td>{_fmt_mtm_html(float(leg.get('mtm') or 0.0))}</td>"
             "</tr>"
         )
-    if legs:
+    if sub_legs:
         rows_html.append('<tr class="ds-grp-gap"><td colspan="17"></td></tr>')
 
+    total_label = f"{index_name} Total MTM" if index_name else "Total MTM"
     table_html = (
         '<div class="ds-table-wrap">'
         '<table class="ds-table ds-legs-table">'
@@ -498,17 +502,32 @@ def _render_strategy_legs_table(legs: List[Dict[str, Any]]) -> None:
         "</tr></thead>"
         f"<tbody>{''.join(rows_html)}</tbody>"
         "<tfoot><tr>"
-        '<td colspan="16" style="text-align:right;">Total MTM</td>'
+        f'<td colspan="16" style="text-align:right;">{html.escape(total_label)}</td>'
         f"<td>{_fmt_mtm_html(total_mtm)}</td>"
         "</tr></tfoot>"
         "</table></div>"
         '<div class="ds-total-bar">'
         f'<span><span class="ds-pill-ce">CALL Total</span> {_fmt_mtm_html(call_mtm)}</span>'
         f'<span><span class="ds-pill-pe">PUT Total</span> {_fmt_mtm_html(put_mtm)}</span>'
-        f'<span><strong>Total MTM:</strong> {_fmt_mtm_html(total_mtm)}</span>'
+        f'<span><strong>{html.escape(total_label)}:</strong> {_fmt_mtm_html(total_mtm)}</span>'
         "</div>"
     )
     st.markdown(table_html, unsafe_allow_html=True)
+
+
+def _render_strategy_legs_table(legs: List[Dict[str, Any]]) -> None:
+    """Render separate Strategy Legs tables for NIFTY and SENSEX so each index P/L is clear."""
+    grouped: Dict[str, List[Dict[str, Any]]] = {}
+    for leg in legs:
+        idx_key = str(leg.get("index_name") or "OTHER").upper()
+        grouped.setdefault(idx_key, []).append(leg)
+
+    ordered_keys = [k for k in ("NIFTY", "SENSEX") if k in grouped] + [
+        k for k in grouped if k not in ("NIFTY", "SENSEX")
+    ]
+    for idx_key in ordered_keys:
+        st.markdown(f"**{idx_key} Positions ({len(grouped[idx_key])} legs)**")
+        _render_single_legs_table(grouped[idx_key], index_name=idx_key)
 
 
 def _compute_window_pnl_rows(legs: List[Dict[str, Any]], snap: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -552,6 +571,7 @@ def _compute_window_pnl_rows(legs: List[Dict[str, Any]], snap: Dict[str, Any]) -
         )
         rows.append(
             {
+                "index_name": cfg.name,
                 "win_index": 0,
                 "label": f"{cfg.name} Hedge (Win #0)",
                 "time_slot": f"{cfg.hedge_entry.strftime('%H:%M')} - {cfg.hedge_exit.strftime('%H:%M')}",
@@ -578,6 +598,7 @@ def _compute_window_pnl_rows(legs: List[Dict[str, Any]], snap: Dict[str, Any]) -
             ce, pe, tot, has_tr = _window_stats(w.index)
             rows.append(
                 {
+                    "index_name": cfg.name,
                     "win_index": w.index,
                     "label": f"{cfg.name} Window #{w.index}" if multi_index else f"Window #{w.index}",
                     "time_slot": w.label,
@@ -591,9 +612,8 @@ def _compute_window_pnl_rows(legs: List[Dict[str, Any]], snap: Dict[str, Any]) -
     return rows
 
 
-def _render_window_pnl_summary(legs: List[Dict[str, Any]], snap: Dict[str, Any]) -> None:
-    """Render per-window P/L table directly below the Strategy Legs table."""
-    rows = _compute_window_pnl_rows(legs, snap)
+def _render_single_window_pnl_table(rows: List[Dict[str, Any]], index_name: str) -> None:
+    """Render one index's per-window P/L table with its own CE/PE/Total footer."""
     total_ce = round(sum(r["ce_pnl"] for r in rows if r["has_trades"]), 2)
     total_pe = round(sum(r["pe_pnl"] for r in rows if r["has_trades"]), 2)
     grand_total = round(sum(r["total_pnl"] for r in rows if r["has_trades"]), 2)
@@ -631,7 +651,7 @@ def _render_window_pnl_summary(legs: List[Dict[str, Any]], snap: Dict[str, Any])
         "</tr></thead>"
         f"<tbody>{''.join(body_html)}</tbody>"
         "<tfoot><tr>"
-        '<td colspan="2">All Windows Total P/L</td>'
+        f'<td colspan="2">{html.escape(index_name)} Total P/L</td>'
         f"<td>{_fmt_mtm_html(total_ce)}</td>"
         f"<td>{_fmt_mtm_html(total_pe)}</td>"
         f"<td>{_fmt_mtm_html(grand_total)}</td>"
@@ -640,6 +660,22 @@ def _render_window_pnl_summary(legs: List[Dict[str, Any]], snap: Dict[str, Any])
         "</table></div>"
     )
     st.markdown(win_html, unsafe_allow_html=True)
+
+
+def _render_window_pnl_summary(legs: List[Dict[str, Any]], snap: Dict[str, Any]) -> None:
+    """Render separate per-window P/L tables for NIFTY and SENSEX."""
+    all_rows = _compute_window_pnl_rows(legs, snap)
+    grouped: Dict[str, List[Dict[str, Any]]] = {}
+    for r in all_rows:
+        idx_key = str(r.get("index_name") or "NIFTY").upper()
+        grouped.setdefault(idx_key, []).append(r)
+
+    ordered_keys = [k for k in ("NIFTY", "SENSEX") if k in grouped] + [
+        k for k in grouped if k not in ("NIFTY", "SENSEX")
+    ]
+    for idx_key in ordered_keys:
+        st.markdown(f"**{idx_key} — Window-wise P/L**")
+        _render_single_window_pnl_table(grouped[idx_key], index_name=idx_key)
 
 
 def _build_legs_csv(legs: List[Dict[str, Any]], snap: Dict[str, Any]) -> str:
@@ -712,6 +748,98 @@ def _build_legs_csv(legs: List[Dict[str, Any]], snap: Dict[str, Any]) -> str:
         )
     writer.writerow(["TOTAL", "ALL LEGS", "", f"{call_mtm:.2f}", f"{put_mtm:.2f}", f"{total_mtm:.2f}", ""])
     return buf.getvalue()
+
+
+def _open_native_save_pdf_dialog(default_path: str) -> str:
+    """Open OS Save-As file dialog in a clean subprocess and return chosen path (or '')."""
+    cur = Path(default_path) if default_path else REPORTS_DIR / "darshan_straddle.pdf"
+    init_dir = str(cur.parent if cur.parent.exists() else REPORTS_DIR)
+    init_file = cur.name or "darshan_straddle.pdf"
+    script = (
+        "import sys, tkinter as tk; from tkinter import filedialog; "
+        "r = tk.Tk(); r.withdraw(); r.attributes('-topmost', True); r.lift(); r.focus_force(); "
+        "p = filedialog.asksaveasfilename(parent=r, title='Save Dashboard PDF As', "
+        "initialdir=sys.argv[1], initialfile=sys.argv[2], "
+        "defaultextension='.pdf', filetypes=[('PDF files', '*.pdf'), ('All files', '*.*')]); "
+        "r.destroy(); print(p or '')"
+    )
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", script, init_dir, init_file],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        return (proc.stdout or "").strip()
+    except Exception:
+        return ""
+
+
+def _browse_pdf_save_path() -> None:
+    """Callback for Browse button inside the Save PDF dialog."""
+    picked = _open_native_save_pdf_dialog(str(st.session_state.get("pdf_dialog_path") or ""))
+    if picked:
+        st.session_state["pdf_dialog_path"] = picked
+
+
+@st.dialog("📄 Save PDF Report", width="medium")
+def _show_save_pdf_dialog(snap: Dict[str, Any]) -> None:
+    """Modal dialog letting the user enter or browse where to save the PDF report."""
+    st.caption("Enter or edit the file path below, or click **Browse...** to pick a folder & filename.")
+    p_col, b_col = st.columns([4.2, 1.3])
+    with p_col:
+        chosen_path = st.text_input(
+            "Save PDF to Path",
+            key="pdf_dialog_path",
+            placeholder=str(REPORTS_DIR / "darshan_straddle.pdf"),
+        )
+    with b_col:
+        st.markdown("<div style='height: 26px;'></div>", unsafe_allow_html=True)
+        st.button(
+            "📂 Browse...",
+            key="pdf_dialog_browse_btn",
+            on_click=_browse_pdf_save_path,
+            width="stretch",
+        )
+
+    win_rows = _compute_window_pnl_rows(snap["legs"], snap)
+    pdf_bytes = generate_dashboard_pdf(snap, win_rows)
+    dl_name = Path(chosen_path.strip()).name if chosen_path.strip() else "darshan_straddle.pdf"
+    if not dl_name.lower().endswith(".pdf"):
+        dl_name += ".pdf"
+
+    a1, a2, a3 = st.columns([1.4, 1.5, 1.1])
+    with a1:
+        if st.button("💾 Save PDF", key="pdf_dialog_save_btn", type="primary", width="stretch"):
+            raw = chosen_path.strip()
+            if not raw:
+                st.error("Please enter a valid file path.")
+                return
+            out_path = Path(raw)
+            if out_path.exists() and out_path.is_dir():
+                out_path = out_path / f"darshan_straddle_{datetime.now(IST).strftime('%Y-%m-%d_%H%M%S')}.pdf"
+            elif out_path.suffix.lower() != ".pdf":
+                out_path = out_path.with_suffix(".pdf")
+            try:
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_bytes(pdf_bytes)
+                st.session_state["last_saved_pdf"] = str(out_path)
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Could not save PDF: {exc}")
+    with a2:
+        st.download_button(
+            label="⬇️ Download Copy",
+            data=pdf_bytes,
+            file_name=dl_name,
+            mime="application/pdf",
+            key="pdf_dialog_dl_btn",
+            width="stretch",
+        )
+    with a3:
+        if st.button("Cancel", key="pdf_dialog_cancel_btn", width="stretch"):
+            st.rerun()
 
 
 def _render_mtm_chart(
@@ -1816,12 +1944,9 @@ def _render_live_dashboard(is_dark: bool = True) -> None:
                 )
         with pdf_btn_col:
             if st.button("📄 Save as PDF", key="save_dashboard_pdf_btn", width="stretch"):
-                win_rows = _compute_window_pnl_rows(snap["legs"], snap)
-                pdf_bytes = generate_dashboard_pdf(snap, win_rows)
-                out_name = f"darshan_straddle_{datetime.now(IST).strftime('%Y-%m-%d_%H%M%S')}.pdf"
-                out_path = REPORTS_DIR / out_name
-                out_path.write_bytes(pdf_bytes)
-                st.session_state["last_saved_pdf"] = str(out_path)
+                default_name = f"darshan_straddle_{datetime.now(IST).strftime('%Y-%m-%d_%H%M%S')}.pdf"
+                st.session_state["pdf_dialog_path"] = str(REPORTS_DIR / default_name)
+                _show_save_pdf_dialog(snap)
         if st.session_state.get("last_saved_pdf"):
             st.success(f"PDF saved to: `{st.session_state['last_saved_pdf']}`")
         if snap["legs"]:
