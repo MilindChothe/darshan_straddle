@@ -7,6 +7,7 @@ import io
 import ipaddress
 import logging
 import re
+import threading
 import time as pytime
 import uuid
 from dataclasses import dataclass
@@ -125,6 +126,7 @@ class KotakNeoBroker:
         self.environment: str = "prod"
         self.last_login_time: Optional[datetime] = None
         self.last_error: str = ""
+        self._api_lock = threading.RLock()
         self._scrip_cache: Dict[str, pd.DataFrame] = {}
         self._cached_ip: str = ""
         self._cached_ip_source: str = ""
@@ -192,14 +194,24 @@ class KotakNeoBroker:
                 init_kwargs["access_token"] = None
             if "neo_fin_key" in init_sig.parameters:
                 init_kwargs["neo_fin_key"] = None
+            if "http2" in init_sig.parameters:
+                init_kwargs["http2"] = False
+            if "timeout" in init_sig.parameters:
+                init_kwargs["timeout"] = 15.0
             if "transport" in init_sig.parameters:
-                # Force IPv4 binding so dual-stack ISPs do not hit Kotak over IPv6 (avoids 100008 unauthorized)
+                # Force IPv4 binding + HTTP/1.1 so dual-stack ISPs & Windows non-blocking sockets
+                # avoid 100008 unauthorized and HTTP/2 WinError 10035 errors.
                 try:
-                    init_kwargs["transport"] = httpx.HTTPTransport(local_address="0.0.0.0", http2=True)
+                    init_kwargs["transport"] = httpx.HTTPTransport(
+                        local_address="0.0.0.0",
+                        http2=False,
+                        retries=1,
+                    )
                 except Exception:
                     init_kwargs["transport"] = httpx.HTTPTransport(local_address="0.0.0.0")
 
             self.client = NeoAPI(**init_kwargs)
+            self._install_safe_rest_wrapper()
 
             totp_sig = inspect.signature(self.client.totp_login)
             totp_kwargs: Dict[str, Any] = {"ucc": ucc, "totp": totp_code}
@@ -240,6 +252,47 @@ class KotakNeoBroker:
             self.last_error = str(exc)
             logger.exception("Kotak Neo login failed")
             return False, f"Kotak Neo login error: {exc}"
+
+    def _install_safe_rest_wrapper(self) -> None:
+        """Serialize concurrent NeoAPI REST calls and reset stale sockets on transient GET WinError 10035."""
+        api_client = getattr(self.client, "api_client", None)
+        rest_client = getattr(api_client, "rest_client", None)
+        orig_request = getattr(rest_client, "request", None)
+        if rest_client is None or orig_request is None or getattr(rest_client, "_ds_wrapped", False):
+            return
+
+        api_lock = self._api_lock
+
+        def _reset_session() -> None:
+            old_sess = getattr(rest_client, "session", None)
+            if old_sess is not None:
+                try:
+                    old_sess.close()
+                except Exception:
+                    pass
+            creator = getattr(rest_client, "_create_session", None)
+            if callable(creator):
+                rest_client.session = creator()
+
+        def safe_request(method: str, url: str, *args: Any, **kwargs: Any) -> Any:
+            with api_lock:
+                is_get = str(method).upper() == "GET"
+                try:
+                    return orig_request(method, url, *args, **kwargs)
+                except Exception as exc:
+                    err_txt = str(exc)
+                    transient = any(
+                        tok in err_txt
+                        for tok in ("10035", "ConnectionTerminated", "RemoteProtocol", "Unable to connect", "timeout")
+                    )
+                    if is_get and transient:
+                        pytime.sleep(0.05)
+                        _reset_session()
+                        return orig_request(method, url, *args, **kwargs)
+                    raise
+
+        rest_client.request = safe_request
+        rest_client._ds_wrapped = True
 
     def logout(self) -> None:
         """Close the active Kotak Neo session."""

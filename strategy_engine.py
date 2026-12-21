@@ -1363,16 +1363,31 @@ class StraddleEngine:
                     item["chg_pct"] = round(chg, 2)
 
     @staticmethod
-    def compute_basket_payoff(basket: List[Dict[str, Any]]) -> Dict[str, Any]:
-        """Compute expiry payoff summary (Net Credit/Debit, Max Profit, Max Loss, Breakevens)."""
+    def compute_basket_payoff(
+        basket: List[Dict[str, Any]],
+        spot: float = 0.0,
+        dte_days: float = 0.0,
+        iv_pct: float = 14.0,
+        target_dte_days: Optional[float] = None,
+        iv_shift_pct: float = 0.0,
+    ) -> Dict[str, Any]:
+        """Compute expiry payoff summary, POP, and expiry + T+0 P&L curve for charting."""
         if not basket:
-            return {"net_premium": 0.0, "max_profit": None, "max_loss": None, "breakevens": []}
+            return {
+                "net_premium": 0.0,
+                "max_profit": None,
+                "max_loss": None,
+                "breakevens": [],
+                "pop": 0.0,
+                "curve": [],
+            }
 
         strikes = sorted({int(x["strike"]) for x in basket})
-        pad = max(2500, int(round(min(strikes) * 0.1)))
+        ref_spot = float(spot) if spot > 0 else float(sum(strikes) / len(strikes))
+        pad = max(2500, int(round(min(strikes) * 0.08)))
         step = 50 if min(strikes) < 50000 else 100
-        lo = max(step, min(strikes) - pad)
-        hi = max(strikes) + pad
+        lo = max(step, int(min(min(strikes), ref_spot) - pad))
+        hi = int(max(max(strikes), ref_spot) + pad)
         grid = sorted(set(list(range(lo, hi + 1, step)) + strikes))
 
         def _item_qty(item: Dict[str, Any]) -> int:
@@ -1418,11 +1433,82 @@ class StraddleEngine:
             prem = float(item.get("ltp") or item.get("custom_price") or 0.0)
             net_prem += (-prem if item.get("side") == "B" else prem) * qty
 
+        # Black-76 T+0 / Target P&L curve and Probability of Profit (POP)
+        eff_dte = max(0.25, float(dte_days))
+        t_rem = eff_dte / 365.0
+        t_tgt = max(0.0, float(eff_dte if target_dte_days is None else target_dte_days)) / 365.0
+        base_vol = max(0.05, float(iv_pct) / 100.0)
+        t_ratio = min(1.0, max(0.0, t_tgt / t_rem)) if t_rem > 1e-6 else 0.0
+
+        leg_models: List[tuple[Dict[str, Any], int, float, bool, float, float, float]] = []
+        for item in basket:
+            qty = _item_qty(item)
+            k = float(item.get("strike", 0.0))
+            prem = float(item.get("ltp") or item.get("custom_price") or 0.0)
+            is_call = str(item.get("option_type", "CE")).upper() == "CE"
+            solved_iv_pct, _ = _solve_iv_and_delta(ref_spot, k, t_rem, prem, is_call, base_vol)
+            leg_vol = max(0.03, solved_iv_pct / 100.0)
+            mark0 = _black76_price(ref_spot, k, t_rem, leg_vol, is_call)
+            entry_adj = prem + (mark0 - prem) * t_ratio
+            shifted_vol = max(0.02, leg_vol + float(iv_shift_pct) / 100.0)
+            leg_models.append((item, qty, k, is_call, entry_adj, shifted_vol, prem))
+
+        def _target_pnl_at(s_val: float) -> float:
+            if t_tgt <= 1e-6:
+                return _payoff_at(s_val)
+            total = 0.0
+            for item, qty, k, is_call, entry_adj, s_vol, _ in leg_models:
+                theo = _black76_price(s_val, k, t_tgt, s_vol, is_call)
+                if item.get("side") == "B":
+                    total += (theo - entry_adj) * qty
+                else:
+                    total += (entry_adj - theo) * qty
+            return round(total, 2)
+
+        # Build ~100-point smooth chart grid anchored around spot + strikes
+        chart_span = max(step * 12, int(round(ref_spot * 0.06)))
+        c_lo = max(step, int(min(min(strikes), ref_spot) - chart_span // 2))
+        c_hi = int(max(max(strikes), ref_spot) + chart_span // 2)
+        c_step = max(step, ((c_hi - c_lo) // 90 // step) * step or step)
+        chart_pts = sorted(set(list(range(c_lo, c_hi + 1, c_step)) + strikes + [int(round(ref_spot))]))
+        curve = [
+            {
+                "spot": float(s),
+                "expiry_pnl": _payoff_at(s),
+                "target_pnl": _target_pnl_at(s),
+            }
+            for s in chart_pts
+        ]
+
+        # Log-normal Probability of Profit (POP) over expiry payoff
+        pop_pct = 0.0
+        sigma_t = base_vol * math.sqrt(t_rem)
+        if ref_spot > 0 and sigma_t > 1e-6:
+            z_lo = -0.5 * sigma_t * sigma_t
+            prob_sum = 0.0
+            for i in range(len(grid) - 1):
+                s1, s2 = grid[i], grid[i + 1]
+                s_mid = 0.5 * (s1 + s2)
+                if s_mid <= 0:
+                    continue
+                p1 = _norm_cdf((math.log(s2 / ref_spot) - z_lo) / sigma_t)
+                p0 = _norm_cdf((math.log(max(1.0, s1) / ref_spot) - z_lo) / sigma_t)
+                if _payoff_at(s_mid) > 0:
+                    prob_sum += max(0.0, p1 - p0)
+            # Tails beyond [lo, hi]
+            if _payoff_at(hi + 1000) > 0:
+                prob_sum += max(0.0, 1.0 - _norm_cdf((math.log(hi / ref_spot) - z_lo) / sigma_t))
+            if _payoff_at(max(1.0, lo - 1000)) > 0:
+                prob_sum += max(0.0, _norm_cdf((math.log(max(1.0, lo) / ref_spot) - z_lo) / sigma_t))
+            pop_pct = round(min(99.9, max(0.0, prob_sum * 100.0)), 2)
+
         return {
             "net_premium": round(net_prem, 2),
             "max_profit": None if unlimited_profit else round(max_p, 2),
             "max_loss": None if unlimited_loss else round(min_p, 2),
             "breakevens": sorted(set(breakevens)),
+            "pop": pop_pct,
+            "curve": curve,
         }
 
     def execute_basket(self, clear_on_success: bool = True, index_name: str = "NIFTY") -> tuple[bool, List[str]]:

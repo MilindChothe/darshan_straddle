@@ -6,19 +6,16 @@ import csv
 import html
 import io
 import os
-import subprocess
-import sys
+import time as pytime
 import urllib.parse
 from datetime import date, datetime
-from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
 import altair as alt
 import pandas as pd
 import streamlit as st
 
-from config import INDEX_CONFIGS, IST, REPORTS_DIR, compute_marketable_limit_price
-from pdf_report import generate_dashboard_pdf
+from config import INDEX_CONFIGS, IST, compute_marketable_limit_price
 from strategy_engine import StraddleEngine
 
 st.set_page_config(
@@ -26,6 +23,16 @@ st.set_page_config(
     page_icon="📈",
     layout="wide",
 )
+
+
+def _render_html_iframe(markup: str, height: int) -> None:
+    """Embed raw HTML/JS via st.iframe (with fallback for older Streamlit versions)."""
+    if hasattr(st, "iframe"):
+        st.iframe(markup, height=height)
+    else:
+        import streamlit.components.v1 as components
+
+        components.html(markup, height=height)
 
 
 @st.cache_resource
@@ -750,107 +757,6 @@ def _build_legs_csv(legs: List[Dict[str, Any]], snap: Dict[str, Any]) -> str:
     return buf.getvalue()
 
 
-def _open_native_save_pdf_dialog(default_path: str) -> str:
-    """Open OS Save-As file dialog in a clean subprocess and return chosen path (or '')."""
-    cur = Path(default_path) if default_path else REPORTS_DIR / "darshan_straddle.pdf"
-    init_dir = str(cur.parent if cur.parent.exists() else REPORTS_DIR)
-    init_file = cur.name or "darshan_straddle.pdf"
-    script = (
-        "import sys, tkinter as tk; from tkinter import filedialog; "
-        "r = tk.Tk(); r.withdraw(); r.attributes('-topmost', True); r.lift(); r.focus_force(); "
-        "p = filedialog.asksaveasfilename(parent=r, title='Save Dashboard PDF As', "
-        "initialdir=sys.argv[1], initialfile=sys.argv[2], "
-        "defaultextension='.pdf', filetypes=[('PDF files', '*.pdf'), ('All files', '*.*')]); "
-        "r.destroy(); print(p or '')"
-    )
-    try:
-        proc = subprocess.run(
-            [sys.executable, "-c", script, init_dir, init_file],
-            capture_output=True,
-            text=True,
-            timeout=120,
-            check=False,
-        )
-        return (proc.stdout or "").strip()
-    except Exception:
-        return ""
-
-
-def _browse_pdf_save_path() -> None:
-    """Callback for Browse button inside the Save PDF dialog."""
-    picked = _open_native_save_pdf_dialog(str(st.session_state.get("pdf_dialog_path") or ""))
-    if picked:
-        st.session_state["pdf_dialog_path"] = picked
-
-
-@st.dialog("📄 Save PDF Report", width="medium")
-def _show_save_pdf_dialog(snap: Dict[str, Any]) -> None:
-    """Modal dialog letting the user download to PC or save a copy on the server."""
-    has_local_gui = (os.name == "nt") or bool(os.environ.get("DISPLAY"))
-    if has_local_gui:
-        st.caption("Enter or edit the file path below, click **Browse...**, or click **Download to PC**.")
-        p_col, b_col = st.columns([4.2, 1.3])
-        with p_col:
-            chosen_path = st.text_input(
-                "Save PDF to Path",
-                key="pdf_dialog_path",
-                placeholder=str(REPORTS_DIR / "darshan_straddle.pdf"),
-            )
-        with b_col:
-            st.markdown("<div style='height: 26px;'></div>", unsafe_allow_html=True)
-            st.button(
-                "📂 Browse...",
-                key="pdf_dialog_browse_btn",
-                on_click=_browse_pdf_save_path,
-                width="stretch",
-            )
-    else:
-        st.info("Running on cloud server: use **⬇️ Download to PC** below to save directly onto your computer.")
-        chosen_path = st.text_input(
-            "Server Save Path (Optional)",
-            key="pdf_dialog_path",
-            placeholder=str(REPORTS_DIR / "darshan_straddle.pdf"),
-        )
-
-    win_rows = _compute_window_pnl_rows(snap["legs"], snap)
-    pdf_bytes = generate_dashboard_pdf(snap, win_rows)
-    dl_name = Path(chosen_path.strip()).name if chosen_path.strip() else "darshan_straddle.pdf"
-    if not dl_name.lower().endswith(".pdf"):
-        dl_name += ".pdf"
-
-    a1, a2, a3 = st.columns([1.4, 1.5, 1.1])
-    with a1:
-        if st.button("💾 Save PDF", key="pdf_dialog_save_btn", type="primary", width="stretch"):
-            raw = chosen_path.strip()
-            if not raw:
-                st.error("Please enter a valid file path.")
-                return
-            out_path = Path(raw)
-            if out_path.exists() and out_path.is_dir():
-                out_path = out_path / f"darshan_straddle_{datetime.now(IST).strftime('%Y-%m-%d_%H%M%S')}.pdf"
-            elif out_path.suffix.lower() != ".pdf":
-                out_path = out_path.with_suffix(".pdf")
-            try:
-                out_path.parent.mkdir(parents=True, exist_ok=True)
-                out_path.write_bytes(pdf_bytes)
-                st.session_state["last_saved_pdf"] = str(out_path)
-                st.rerun()
-            except Exception as exc:
-                st.error(f"Could not save PDF: {exc}")
-    with a2:
-        st.download_button(
-            label="⬇️ Download to PC",
-            data=pdf_bytes,
-            file_name=dl_name,
-            mime="application/pdf",
-            key="pdf_dialog_dl_btn",
-            width="stretch",
-        )
-    with a3:
-        if st.button("Cancel", key="pdf_dialog_cancel_btn", width="stretch"):
-            st.rerun()
-
-
 def _render_mtm_chart(
     mtm_history: List[Dict[str, Any]],
     current_mtm: float,
@@ -1060,16 +966,16 @@ def _render_option_chain(
 
     summary_html = (
         f'<div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;'
-        f'gap:14px;padding:10px 14px;border:1px solid {border};border-radius:10px 10px 0 0;'
-        f'background:{bg_hdr};color:{text};font-size:13px;">'
-        f'<span><strong>Expiry:</strong> {html.escape(expiry_str)} ({chain.get("dte", 0)} DTE) &nbsp;•&nbsp; '
+        f'gap:10px;padding:6px 10px;border:1px solid {border};border-radius:8px 8px 0 0;'
+        f'background:{bg_hdr};color:{text};font-size:11.5px;">'
+        f'<span><strong>Exp:</strong> {html.escape(expiry_str)} ({chain.get("dte", 0)} DTE) &nbsp;•&nbsp; '
         f'<strong>Spot:</strong> {chain.get("spot", 0.0):,.2f} &nbsp;•&nbsp; '
         f'<strong>ATM:</strong> {atm} &nbsp;•&nbsp; '
-        f'<strong>Straddle Prem:</strong> ₹{chain.get("straddle_prem", 0.0):,.2f}</span>'
+        f'<strong>Straddle:</strong> ₹{chain.get("straddle_prem", 0.0):,.2f}</span>'
         f'<span><strong>PCR:</strong> {chain.get("pcr", 0.0):.2f} &nbsp;•&nbsp; '
-        f'<span style="color:#DC2626;font-weight:600;">Call OI: {_fmt_oi_compact(chain.get("total_ce_oi", 0.0))}</span>'
+        f'<span style="color:#DC2626;font-weight:600;">CE OI: {_fmt_oi_compact(chain.get("total_ce_oi", 0.0))}</span>'
         f' &nbsp;|&nbsp; '
-        f'<span style="color:#16A34A;font-weight:600;">Put OI: {_fmt_oi_compact(chain.get("total_pe_oi", 0.0))}</span>'
+        f'<span style="color:#16A34A;font-weight:600;">PE OI: {_fmt_oi_compact(chain.get("total_pe_oi", 0.0))}</span>'
         f' &nbsp;•&nbsp; <strong>Max Pain:</strong> {chain.get("max_pain", atm)}</span>'
         f'</div>'
     )
@@ -1153,40 +1059,204 @@ def _render_option_chain(
 
         body_rows.append(
             '<tr class="oc-row">'
-            f'<td style="background:{ce_bg};text-align:right;padding:7px 12px;border-bottom:1px solid {border};min-width:130px;">'
-            f'<div style="font-size:12px;color:{text};">{ce_oi_txt}</div>'
-            f'<div style="height:5px;background:{ce_bar};width:{ce_w}%;margin-left:auto;border-radius:3px;"></div></td>'
-            f'<td style="background:{ce_bg};text-align:right;padding:7px 10px;border-bottom:1px solid {border};color:{text};">'
-            f'<strong>{ce_delta_txt}</strong> <span style="color:{muted};font-size:11px;">({ce_iv_txt})</span></td>'
-            f'<td style="background:{ce_bg};text-align:right;padding:7px 12px;border-bottom:1px solid {border};white-space:nowrap;">'
+            f'<td style="background:{ce_bg};text-align:right;padding:3px 5px;border-bottom:1px solid {border};min-width:74px;">'
+            f'<div style="font-size:10.5px;color:{text};">{ce_oi_txt}</div>'
+            f'<div style="height:3px;background:{ce_bar};width:{ce_w}%;margin-left:auto;border-radius:2px;"></div></td>'
+            f'<td style="background:{ce_bg};text-align:right;padding:3px 5px;border-bottom:1px solid {border};color:{text};font-size:11px;white-space:nowrap;">'
+            f'<strong>{ce_delta_txt}</strong> <span style="color:{muted};font-size:10px;">({ce_iv_txt})</span></td>'
+            f'<td style="background:{ce_bg};text-align:right;padding:3px 5px;border-bottom:1px solid {border};white-space:nowrap;font-size:11.5px;">'
             f'{_hover_bs(s, "CE")} {ce_badges} <strong style="color:{text};">{ce_ltp_txt}</strong> {ce_chg_txt}</td>'
-            f'<td style="background:{mid_bg};text-align:center;padding:7px 14px;border-bottom:1px solid {border};'
-            f'border-left:1px solid {border};border-right:1px solid {border};color:{text};white-space:nowrap;">{strike_label}</td>'
-            f'<td style="background:{pe_bg};text-align:left;padding:7px 12px;border-bottom:1px solid {border};white-space:nowrap;">'
+            f'<td style="background:{mid_bg};text-align:center;padding:3px 6px;border-bottom:1px solid {border};'
+            f'border-left:1px solid {border};border-right:1px solid {border};color:{text};white-space:nowrap;font-size:11.5px;">{strike_label}</td>'
+            f'<td style="background:{pe_bg};text-align:left;padding:3px 5px;border-bottom:1px solid {border};white-space:nowrap;font-size:11.5px;">'
             f'<strong style="color:{text};">{pe_ltp_txt}</strong> {pe_chg_txt} {pe_badges} {_hover_bs(s, "PE")}</td>'
-            f'<td style="background:{pe_bg};text-align:left;padding:7px 10px;border-bottom:1px solid {border};color:{text};">'
-            f'<strong>{pe_delta_txt}</strong> <span style="color:{muted};font-size:11px;">({pe_iv_txt})</span></td>'
-            f'<td style="background:{pe_bg};text-align:left;padding:7px 12px;border-bottom:1px solid {border};min-width:130px;">'
-            f'<div style="font-size:12px;color:{text};">{pe_oi_txt}</div>'
-            f'<div style="height:5px;background:{pe_bar};width:{pe_w}%;border-radius:3px;"></div></td>'
+            f'<td style="background:{pe_bg};text-align:left;padding:3px 5px;border-bottom:1px solid {border};color:{text};font-size:11px;white-space:nowrap;">'
+            f'<strong>{pe_delta_txt}</strong> <span style="color:{muted};font-size:10px;">({pe_iv_txt})</span></td>'
+            f'<td style="background:{pe_bg};text-align:left;padding:3px 5px;border-bottom:1px solid {border};min-width:74px;">'
+            f'<div style="font-size:10.5px;color:{text};">{pe_oi_txt}</div>'
+            f'<div style="height:3px;background:{pe_bar};width:{pe_w}%;border-radius:2px;"></div></td>'
             "</tr>"
         )
 
+    th_base = f"position:sticky;top:0;z-index:2;background:{bg_hdr};padding:5px 5px;border-bottom:1px solid {border};"
     table_html = (
         summary_html
-        + f'<div style="width:100%;overflow-x:auto;border:1px solid {border};border-top:none;border-radius:0 0 10px 10px;background:{bg};">'
-        f'<table style="width:100%;border-collapse:collapse;font-size:13px;">'
-        f'<thead><tr style="background:{bg_hdr};color:{muted};">'
-        f'<th style="text-align:right;padding:9px 12px;border-bottom:1px solid {border};">Call OI (Chg)</th>'
-        f'<th style="text-align:right;padding:9px 10px;border-bottom:1px solid {border};">Call Delta (IV)</th>'
-        f'<th style="text-align:right;padding:9px 12px;border-bottom:1px solid {border};">Call LTP</th>'
-        f'<th style="text-align:center;padding:9px 14px;border-bottom:1px solid {border};">Strike</th>'
-        f'<th style="text-align:left;padding:9px 12px;border-bottom:1px solid {border};">Put LTP</th>'
-        f'<th style="text-align:left;padding:9px 10px;border-bottom:1px solid {border};">Put Delta (IV)</th>'
-        f'<th style="text-align:left;padding:9px 12px;border-bottom:1px solid {border};">Put OI (Chg)</th>'
+        + f'<div style="width:100%;max-height:510px;overflow:auto;border:1px solid {border};border-top:none;border-radius:0 0 8px 8px;background:{bg};">'
+        f'<table style="width:100%;border-collapse:collapse;font-size:11.5px;">'
+        f'<thead><tr style="color:{muted};font-size:10.5px;">'
+        f'<th style="{th_base}text-align:right;">Call OI (Chg)</th>'
+        f'<th style="{th_base}text-align:right;">Call Δ (IV)</th>'
+        f'<th style="{th_base}text-align:right;">Call LTP</th>'
+        f'<th style="{th_base}text-align:center;">Strike</th>'
+        f'<th style="{th_base}text-align:left;">Put LTP</th>'
+        f'<th style="{th_base}text-align:left;">Put Δ (IV)</th>'
+        f'<th style="{th_base}text-align:left;">Put OI (Chg)</th>'
         f'</tr></thead><tbody>{"".join(body_rows)}</tbody></table></div>'
     )
     st.markdown(table_html, unsafe_allow_html=True)
+
+
+def _render_basket_payoff_chart(
+    basket: List[Dict[str, Any]],
+    chain: Dict[str, Any],
+    is_dark: bool,
+    index_name: str = "NIFTY",
+) -> None:
+    """Render compact Stockmock-style Payoff Chart (Expiry + T+0 dashed curve) fitting one screen."""
+    cfg = INDEX_CONFIGS[index_name.upper()]
+    kp = cfg.name.lower()
+
+    if not basket:
+        st.info(f"**📈 {cfg.name} Payoff Chart** — Hover any strike on the left and click **B** (Buy) or **S** (Sell) to plot live payoff.")
+        return
+
+    spot = float(chain.get("spot") or 0.0)
+    dte = int(chain.get("dte") or 0)
+    max_dte = float(max(1, dte))
+    rows = chain.get("rows", [])
+    atm_row = next((r for r in rows if r.get("is_atm")), None)
+    atm_iv = float(atm_row.get("ce_iv") or atm_row.get("pe_iv") or 14.0) if atm_row else 14.0
+    if atm_iv <= 0:
+        atm_iv = 14.0
+
+    tgt_key = f"{kp}_payoff_target_dte"
+    iv_key = f"{kp}_payoff_iv_shift"
+    if tgt_key in st.session_state and float(st.session_state[tgt_key]) > max_dte:
+        st.session_state[tgt_key] = max_dte
+    target_dte = float(st.session_state.get(tgt_key, max_dte))
+    iv_shift = float(st.session_state.get(iv_key, 0.0))
+
+    payoff = engine.compute_basket_payoff(
+        basket,
+        spot=spot,
+        dte_days=max_dte,
+        iv_pct=atm_iv,
+        target_dte_days=target_dte,
+        iv_shift_pct=iv_shift,
+    )
+    net_prem = float(payoff["net_premium"])
+    net_label = "Net Credit" if net_prem >= 0 else "Net Debit"
+    max_p = payoff["max_profit"]
+    max_l = payoff["max_loss"]
+    pop_val = float(payoff.get("pop") or 0.0)
+    be_list = payoff["breakevens"]
+
+    if be_list and spot > 0:
+        be_txt = ", ".join(f"{b} ({((b - spot) / spot) * 100:+.1f}%)" for b in be_list)
+    elif be_list:
+        be_txt = ", ".join(str(b) for b in be_list)
+    else:
+        be_txt = "—"
+
+    max_p_txt = "Unlimited" if max_p is None else (f"+₹{max_p:,.0f}" if max_p >= 0 else f"-₹{abs(max_p):,.0f}")
+    max_l_txt = "Unlimited" if max_l is None else (f"-₹{abs(max_l):,.0f}" if max_l < 0 else f"+₹{max_l:,.0f}")
+    max_p_col = "#16A34A" if (max_p is None or max_p >= 0) else "#DC2626"
+    max_l_col = "#DC2626" if (max_l is None or max_l < 0) else "#16A34A"
+    net_col = "#16A34A" if net_prem >= 0 else "#DC2626"
+
+    hdr_bg = "#1D2430" if is_dark else "#F8FAFC"
+    hdr_bdr = "#2D3748" if is_dark else "#E2E8F0"
+    hdr_lbl = "#94A3B8" if is_dark else "#64748B"
+    hdr_txt = "#F1F5F9" if is_dark else "#0F172A"
+
+    metrics_html = (
+        f'<div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;'
+        f'gap:10px;padding:6px 12px;margin-bottom:4px;border:1px solid {hdr_bdr};border-radius:8px;'
+        f'background:{hdr_bg};font-size:12px;">'
+        f'<div><div style="color:{hdr_lbl};font-size:10.5px;">Max Profit</div>'
+        f'<div style="color:{max_p_col};font-weight:700;">{max_p_txt}</div></div>'
+        f'<div><div style="color:{hdr_lbl};font-size:10.5px;">Max Loss</div>'
+        f'<div style="color:{max_l_col};font-weight:700;">{max_l_txt}</div></div>'
+        f'<div><div style="color:{hdr_lbl};font-size:10.5px;">POP</div>'
+        f'<div style="color:{hdr_txt};font-weight:700;">{pop_val:.1f}%</div></div>'
+        f'<div><div style="color:{hdr_lbl};font-size:10.5px;">{net_label}</div>'
+        f'<div style="color:{net_col};font-weight:700;">₹{abs(net_prem):,.0f}</div></div>'
+        f'<div><div style="color:{hdr_lbl};font-size:10.5px;">Breakevens</div>'
+        f'<div style="color:{hdr_txt};font-weight:700;">{html.escape(be_txt)}</div></div>'
+        f'</div>'
+    )
+    st.markdown(metrics_html, unsafe_allow_html=True)
+
+    curve = payoff.get("curve") or []
+    if not curve:
+        return
+
+    df_curve = pd.DataFrame(curve)
+    df_curve["profit_area"] = df_curve["expiry_pnl"].clip(lower=0.0)
+    df_curve["loss_area"] = df_curve["expiry_pnl"].clip(upper=0.0)
+    df_curve["zero"] = 0.0
+
+    axis_col = "#94A3B8" if is_dark else "#475569"
+    grid_col = "rgba(148,163,184,0.16)" if is_dark else "rgba(148,163,184,0.28)"
+    exp_line_col = "#A78BFA" if is_dark else "#1E293B"
+    tgt_line_col = "#38BDF8" if is_dark else "#0284C7"
+
+    base = alt.Chart(df_curve).encode(
+        x=alt.X("spot:Q", title=None, scale=alt.Scale(zero=False), axis=alt.Axis(labelColor=axis_col, gridColor=grid_col))
+    )
+
+    profit_area = base.mark_area(color="#22C55E", opacity=0.22).encode(
+        y=alt.Y("profit_area:Q", title="P&L (₹)", axis=alt.Axis(labelColor=axis_col, titleColor=axis_col, gridColor=grid_col)),
+        y2="zero:Q",
+    )
+    loss_area = base.mark_area(color="#EF4444", opacity=0.20).encode(
+        y="loss_area:Q",
+        y2="zero:Q",
+    )
+    zero_rule = base.mark_rule(color=axis_col, strokeWidth=1, opacity=0.7).encode(y="zero:Q")
+
+    expiry_line = base.mark_line(color=exp_line_col, strokeWidth=2.2).encode(
+        y="expiry_pnl:Q",
+        tooltip=[
+            alt.Tooltip("spot:Q", title="Spot", format=",.0f"),
+            alt.Tooltip("expiry_pnl:Q", title="Expiry P&L (₹)", format=",.2f"),
+            alt.Tooltip("target_pnl:Q", title="Target T+0 P&L (₹)", format=",.2f"),
+        ],
+    )
+    target_line = base.mark_line(color=tgt_line_col, strokeWidth=1.9, strokeDash=[5, 4]).encode(
+        y="target_pnl:Q",
+    )
+
+    layers = [profit_area, loss_area, zero_rule, expiry_line, target_line]
+    if spot > 0:
+        spot_df = pd.DataFrame([{"spot": spot, "label": f"Spot: {spot:,.1f}"}])
+        spot_rule = alt.Chart(spot_df).mark_rule(color="#64748B", strokeWidth=1.4, strokeDash=[3, 3]).encode(
+            x="spot:Q"
+        )
+        spot_text = alt.Chart(spot_df).mark_text(
+            align="left", dx=5, dy=-6, fontSize=10.5, fontWeight="bold", color=axis_col
+        ).encode(x="spot:Q", y=alt.value(12), text="label:N")
+        layers.extend([spot_rule, spot_text])
+
+    chart = (
+        alt.layer(*layers)
+        .properties(height=180)
+        .configure_view(strokeWidth=0)
+        .interactive()
+    )
+    st.altair_chart(chart, width="stretch")
+
+    sc1, sc2 = st.columns(2)
+    with sc1:
+        st.number_input(
+            "Target Days Left (Today → Expiry)",
+            min_value=0.0,
+            max_value=max_dte,
+            value=min(max_dte, target_dte),
+            step=0.5,
+            key=tgt_key,
+            help="Reduce toward 0 to simulate time decay up to expiry (blue dashed line).",
+        )
+    with sc2:
+        st.number_input(
+            "Change IV (%)",
+            min_value=-10.0,
+            max_value=10.0,
+            value=iv_shift,
+            step=0.5,
+            key=iv_key,
+            help="Simulate an IV drop or spike on the blue dashed Target P&L curve.",
+        )
 
 
 def _render_basket_builder(
@@ -1195,18 +1265,18 @@ def _render_basket_builder(
     effective_exp_str: str,
     is_dark: bool,
     index_name: str = "NIFTY",
+    show_payoff_metrics: bool = True,
 ) -> None:
     """Render interactive Option Strategy Basket directly below the Option Chain."""
     cfg = INDEX_CONFIGS[index_name.upper()]
     kp = cfg.name.lower()
     feedback_key = f"{kp}_basket_feedback"
 
-    st.divider()
-    bh1, bh2 = st.columns([6, 1.5])
+    bh1, bh2 = st.columns([5.5, 1.5])
     with bh1:
-        st.subheader(f"🧺 {cfg.name} Strategy Basket (Multi-Leg Order Builder)")
+        st.markdown(f"**🧺 {cfg.name} Basket ({len([b for b in snap.get('basket', []) if str(b.get('index_name') or 'NIFTY').upper() == cfg.name])} legs)**")
     with bh2:
-        if st.button("🔄 Refresh Basket LTP", key=f"{kp}_basket_refresh_ltp", width="stretch"):
+        if st.button("🔄 Refresh LTP", key=f"{kp}_basket_refresh_ltp", width="stretch"):
             engine.refresh_basket_quotes(index_name=cfg.name)
             st.rerun()
 
@@ -1248,158 +1318,166 @@ def _render_basket_builder(
         st.info(f"{cfg.name} basket is empty. Hover any strike in the Option Chain above and click **B** (Buy) or **S** (Sell) to add legs.")
         return
 
-    payoff = engine.compute_basket_payoff(basket)
-    net_prem = float(payoff["net_premium"])
-    net_label = "Net Credit" if net_prem >= 0 else "Net Debit"
-    max_p = payoff["max_profit"]
-    max_l = payoff["max_loss"]
-    be_list = payoff["breakevens"]
+    if show_payoff_metrics:
+        payoff = engine.compute_basket_payoff(basket)
+        net_prem = float(payoff["net_premium"])
+        net_label = "Net Credit" if net_prem >= 0 else "Net Debit"
+        max_p = payoff["max_profit"]
+        max_l = payoff["max_loss"]
+        be_list = payoff["breakevens"]
 
-    pm1, pm2, pm3, pm4 = st.columns(4)
-    pm1.metric(net_label, f"₹{abs(net_prem):,.2f}")
-    pm2.metric("Max Profit", "Unlimited" if max_p is None else f"+₹{max_p:,.2f}" if max_p >= 0 else f"-₹{abs(max_p):,.2f}")
-    pm3.metric("Max Loss", "Unlimited" if max_l is None else f"-₹{abs(max_l):,.2f}" if max_l < 0 else f"+₹{max_l:,.2f}")
-    pm4.metric("Breakevens", ", ".join(str(b) for b in be_list) if be_list else "—")
+        pm1, pm2, pm3, pm4 = st.columns(4)
+        pm1.metric(net_label, f"₹{abs(net_prem):,.2f}")
+        pm2.metric("Max Profit", "Unlimited" if max_p is None else f"+₹{max_p:,.2f}" if max_p >= 0 else f"-₹{abs(max_p):,.2f}")
+        pm3.metric("Max Loss", "Unlimited" if max_l is None else f"-₹{abs(max_l):,.2f}" if max_l < 0 else f"+₹{max_l:,.2f}")
+        pm4.metric("Breakevens", ", ".join(str(b) for b in be_list) if be_list else "—")
 
     # Header row
-    h_cols = st.columns([2.4, 0.8, 1.5, 1.0, 1.8, 1.3, 1.8, 0.6])
+    bk_col_spec = [2.1, 0.7, 1.35, 0.9, 1.45, 0.95, 1.45, 0.7]
+    h_cols = st.columns(bk_col_spec)
     h_cols[0].markdown("**Option / LTP**")
-    h_cols[1].markdown("**B / S**")
+    h_cols[1].markdown("**B/S**")
     h_cols[2].markdown("**Strike**")
     h_cols[3].markdown("**Type**")
     h_cols[4].markdown("**Expiry**")
-    h_cols[5].markdown("**Lots (Qty)**")
-    h_cols[6].markdown("**Limit Price (₹)**")
+    h_cols[5].markdown("**Lots**")
+    h_cols[6].markdown("**Limit (₹)**")
     h_cols[7].markdown("**Del**")
 
-    for item in basket:
-        iid = str(item["id"])
-        ltp_val = float(item.get("ltp") or 0.0)
-        chg_val = float(item.get("chg_pct") or 0.0)
-        chg_col = "#16A34A" if chg_val >= 0 else "#DC2626"
-        lot_sz = int(item.get("lot_size") or cfg.default_lot_size)
-        cur_lots = int(item.get("lots") or 1)
-        cur_qty = cur_lots * lot_sz
+    legs_host = st.container(height=155) if len(basket) >= 3 else st.container()
+    with legs_host:
+        for item in basket:
+            iid = str(item["id"])
+            ltp_val = float(item.get("ltp") or 0.0)
+            chg_val = float(item.get("chg_pct") or 0.0)
+            chg_col = "#16A34A" if chg_val >= 0 else "#DC2626"
+            lot_sz = int(item.get("lot_size") or cfg.default_lot_size)
+            cur_lots = int(item.get("lots") or 1)
+            cur_qty = cur_lots * lot_sz
 
-        r_cols = st.columns([2.4, 0.8, 1.5, 1.0, 1.8, 1.3, 1.8, 0.6])
-        with r_cols[0]:
-            st.markdown(
-                f"**{html.escape(str(item.get('symbol', cfg.name)))}**<br>"
-                f"<span style='font-size:12px;'>{ltp_val:.2f} "
-                f"<span style='color:{chg_col};'>({chg_val:+.2f}%)</span></span>",
-                unsafe_allow_html=True,
-            )
-        with r_cols[1]:
-            cur_side = str(item.get("side", "B")).upper()
-            btn_lbl = "🟦 B" if cur_side == "B" else "🟥 S"
-            if st.button(btn_lbl, key=f"{kp}_bk_side_{iid}", help="Click to toggle BUY / SELL", width="stretch"):
-                engine.update_basket_item(iid, side=("S" if cur_side == "B" else "B"))
-                st.rerun()
-        with r_cols[2]:
-            new_strike = int(
-                st.number_input(
-                    "Strike",
-                    min_value=5000,
-                    max_value=200000,
-                    value=int(item.get("strike") or default_atm),
-                    step=cfg.strike_step,
-                    key=f"{kp}_bk_stk_{iid}",
-                    label_visibility="collapsed",
+            r_cols = st.columns(bk_col_spec)
+            with r_cols[0]:
+                st.markdown(
+                    f"<div style='font-size:12px;line-height:1.25;'><strong>{html.escape(str(item.get('symbol', cfg.name)))}</strong><br>"
+                    f"{ltp_val:.2f} <span style='color:{chg_col};'>({chg_val:+.2f}%)</span></div>",
+                    unsafe_allow_html=True,
                 )
-            )
-            if new_strike != int(item.get("strike") or 0):
-                engine.update_basket_item(iid, strike=new_strike)
-                st.rerun()
-        with r_cols[3]:
-            cur_opt = str(item.get("option_type", "CE")).upper()
-            new_opt = st.selectbox(
-                "Type",
-                ["CE", "PE"],
-                index=0 if cur_opt == "CE" else 1,
-                key=f"{kp}_bk_opt_{iid}",
-                label_visibility="collapsed",
-            )
-            if new_opt != cur_opt:
-                engine.update_basket_item(iid, option_type=new_opt)
-                st.rerun()
-        with r_cols[4]:
-            item_exp = str(item.get("expiry") or "")
-            exp_opts = exp_list if exp_list else ([item_exp] if item_exp else ["2026-12-15"])
-            if item_exp and item_exp not in exp_opts:
-                exp_opts = [item_exp] + exp_opts
-            new_exp = st.selectbox(
-                "Exp",
-                exp_opts,
-                index=exp_opts.index(item_exp) if item_exp in exp_opts else 0,
-                key=f"{kp}_bk_exp_{iid}",
-                label_visibility="collapsed",
-            )
-            if new_exp != item_exp:
-                engine.update_basket_item(iid, expiry=new_exp)
-                st.rerun()
-        with r_cols[5]:
-            new_lots = int(
-                st.number_input(
-                    "Lots",
-                    min_value=1,
-                    max_value=100,
-                    value=cur_lots,
-                    step=1,
-                    key=f"{kp}_bk_lots_{iid}",
-                    label_visibility="collapsed",
-                )
-            )
-            st.caption(f"Qty: {cur_qty}")
-            if new_lots != cur_lots:
-                engine.update_basket_item(iid, lots=new_lots)
-                st.rerun()
-        with r_cols[6]:
-            auto_lim = bool(item.get("auto_limit", True))
-            auto_px = compute_marketable_limit_price(
-                ltp_val if ltp_val > 0 else 1.0,
-                cur_side,
-                buffer_pct=engine.settings.entry_limit_buffer_pct,
-                min_buffer_pts=engine.settings.entry_limit_min_buffer_pts,
-            )
-            if auto_lim:
-                st.caption(f"Auto Limit: ₹{auto_px:.2f}")
-            else:
-                new_px = float(
+            with r_cols[1]:
+                cur_side = str(item.get("side", "B")).upper()
+                if st.button(
+                    cur_side,
+                    key=f"{kp}_bk_side_{iid}",
+                    type="primary" if cur_side == "B" else "secondary",
+                    help="Click to toggle B (Buy) / S (Sell)",
+                    width="stretch",
+                ):
+                    engine.update_basket_item(iid, side=("S" if cur_side == "B" else "B"))
+                    st.rerun()
+            with r_cols[2]:
+                new_strike = int(
                     st.number_input(
-                        "Limit",
-                        min_value=0.05,
-                        max_value=50000.0,
-                        value=max(0.05, float(item.get("custom_price") or auto_px)),
-                        step=0.05,
-                        key=f"{kp}_bk_px_{iid}",
+                        "Strike",
+                        min_value=5000,
+                        max_value=200000,
+                        value=int(item.get("strike") or default_atm),
+                        step=cfg.strike_step,
+                        key=f"{kp}_bk_stk_{iid}",
                         label_visibility="collapsed",
                     )
                 )
-                if abs(new_px - float(item.get("custom_price") or 0.0)) > 1e-6:
-                    engine.update_basket_item(iid, custom_price=new_px)
-            new_auto = st.checkbox("Auto Limit", value=auto_lim, key=f"{kp}_bk_auto_{iid}")
-            if new_auto != auto_lim:
-                engine.update_basket_item(iid, auto_limit=new_auto)
-                st.rerun()
-        with r_cols[7]:
-            if st.button("🗑️", key=f"{kp}_bk_del_{iid}", help="Remove leg", width="stretch"):
-                engine.remove_from_basket(iid)
-                st.rerun()
+                if new_strike != int(item.get("strike") or 0):
+                    engine.update_basket_item(iid, strike=new_strike)
+                    st.rerun()
+            with r_cols[3]:
+                cur_opt = str(item.get("option_type", "CE")).upper()
+                new_opt = st.selectbox(
+                    "Type",
+                    ["CE", "PE"],
+                    index=0 if cur_opt == "CE" else 1,
+                    key=f"{kp}_bk_opt_{iid}",
+                    label_visibility="collapsed",
+                )
+                if new_opt != cur_opt:
+                    engine.update_basket_item(iid, option_type=new_opt)
+                    st.rerun()
+            with r_cols[4]:
+                item_exp = str(item.get("expiry") or "")
+                exp_opts = exp_list if exp_list else ([item_exp] if item_exp else ["2026-12-15"])
+                if item_exp and item_exp not in exp_opts:
+                    exp_opts = [item_exp] + exp_opts
+                new_exp = st.selectbox(
+                    "Exp",
+                    exp_opts,
+                    index=exp_opts.index(item_exp) if item_exp in exp_opts else 0,
+                    key=f"{kp}_bk_exp_{iid}",
+                    label_visibility="collapsed",
+                )
+                if new_exp != item_exp:
+                    engine.update_basket_item(iid, expiry=new_exp)
+                    st.rerun()
+            with r_cols[5]:
+                new_lots = int(
+                    st.number_input(
+                        "Lots",
+                        min_value=1,
+                        max_value=100,
+                        value=cur_lots,
+                        step=1,
+                        key=f"{kp}_bk_lots_{iid}",
+                        label_visibility="collapsed",
+                        help=f"Qty: {cur_qty}",
+                    )
+                )
+                st.caption(f"Qty: {cur_qty}")
+                if new_lots != cur_lots:
+                    engine.update_basket_item(iid, lots=new_lots)
+                    st.rerun()
+            with r_cols[6]:
+                auto_lim = bool(item.get("auto_limit", True))
+                auto_px = compute_marketable_limit_price(
+                    ltp_val if ltp_val > 0 else 1.0,
+                    cur_side,
+                    buffer_pct=engine.settings.entry_limit_buffer_pct,
+                    min_buffer_pts=engine.settings.entry_limit_min_buffer_pts,
+                )
+                if auto_lim:
+                    st.caption(f"Auto: ₹{auto_px:.2f}")
+                else:
+                    new_px = float(
+                        st.number_input(
+                            "Limit",
+                            min_value=0.05,
+                            max_value=50000.0,
+                            value=max(0.05, float(item.get("custom_price") or auto_px)),
+                            step=0.05,
+                            key=f"{kp}_bk_px_{iid}",
+                            label_visibility="collapsed",
+                        )
+                    )
+                    if abs(new_px - float(item.get("custom_price") or 0.0)) > 1e-6:
+                        engine.update_basket_item(iid, custom_price=new_px)
+                new_auto = st.checkbox("Auto", value=auto_lim, key=f"{kp}_bk_auto_{iid}")
+                if new_auto != auto_lim:
+                    engine.update_basket_item(iid, auto_limit=new_auto)
+                    st.rerun()
+            with r_cols[7]:
+                if st.button("✕", key=f"{kp}_bk_del_{iid}", help="Remove leg", width="stretch"):
+                    engine.remove_from_basket(iid)
+                    st.rerun()
 
     # Bottom footer bar
-    st.divider()
     funds = snap.get("kotak_funds") or {}
     avail_margin = f"₹{float(funds.get('net', 0.0)):,.2f}" if funds.get("connected") else "Not Connected"
 
-    f1, f2, f3, f4, f5 = st.columns([1.8, 1.2, 2.5, 1.5, 2.0])
-    bulk_lots = int(f1.number_input("Set lots for all legs", min_value=1, max_value=100, value=1, step=1, key=f"{kp}_bk_bulk_lots"))
+    f1, f2, f3, f4, f5 = st.columns([1.4, 1.1, 2.3, 1.3, 1.9])
+    bulk_lots = int(f1.number_input("Bulk Lots", min_value=1, max_value=100, value=1, step=1, key=f"{kp}_bk_bulk_lots"))
     f2.markdown("<div style='height: 26px;'></div>", unsafe_allow_html=True)
     if f2.button("Apply Lots", key=f"{kp}_bk_apply_lots", width="stretch"):
         engine.set_all_basket_lots(bulk_lots, index_name=cfg.name)
         st.rerun()
-    f3.markdown(f"<div style='padding-top:28px;'><strong>Available Margin:</strong> {avail_margin}</div>", unsafe_allow_html=True)
+    f3.markdown(f"<div style='padding-top:28px;font-size:12.5px;'><strong>Margin:</strong> {avail_margin}</div>", unsafe_allow_html=True)
     f4.markdown("<div style='height: 26px;'></div>", unsafe_allow_html=True)
-    if f4.button("🧹 Clear Basket", key=f"{kp}_bk_clear_btn", width="stretch"):
+    if f4.button("🧹 Clear", key=f"{kp}_bk_clear_btn", width="stretch"):
         engine.clear_basket(index_name=cfg.name)
         st.session_state.pop(feedback_key, None)
         st.rerun()
@@ -1415,10 +1493,9 @@ def _render_basket_builder(
 
 
 def _render_expiry_tab(index_name: str, snap: Dict[str, Any], is_dark: bool) -> None:
-    """Render Expiry selector, Option Chain, and Strategy Basket for NIFTY or SENSEX."""
+    """Render Expiry selector, Option Chain, Payoff Chart, and Strategy Basket in one screen."""
     cfg = INDEX_CONFIGS[index_name.upper()]
     kp = cfg.name.lower()
-    st.subheader(f"📅 {cfg.name} Expiry Selection")
 
     exp_list: List[str] = snap.get(f"{kp}_expiries", [])
     exp_options = ["AUTO (Near Weekly)"] + exp_list
@@ -1469,8 +1546,24 @@ def _render_expiry_tab(index_name: str, snap: Dict[str, Any], is_dark: bool) -> 
         chosen_exp if chosen_exp != "AUTO (Near Weekly)" else (exp_list[0] if exp_list else "")
     )
     chain_data = engine.get_option_chain(cfg.name, effective_exp_str, strikes_each_side=int(strikes_side))
-    _render_option_chain(chain_data, snap["legs"], is_dark=is_dark)
-    _render_basket_builder(snap, exp_list, effective_exp_str, is_dark=is_dark, index_name=cfg.name)
+    index_basket = [
+        b for b in snap.get("basket", []) if str(b.get("index_name") or "NIFTY").upper() == cfg.name
+    ]
+
+    left_col, right_col = st.columns([1.05, 1.35], gap="medium")
+    with left_col:
+        _render_option_chain(chain_data, snap["legs"], is_dark=is_dark)
+    with right_col:
+        _render_basket_payoff_chart(index_basket, chain_data, is_dark=is_dark, index_name=cfg.name)
+        _render_basket_builder(
+            snap,
+            exp_list,
+            effective_exp_str,
+            is_dark=is_dark,
+            index_name=cfg.name,
+            show_payoff_metrics=False,
+        )
+    st.markdown("<div style='height:240px;'></div>", unsafe_allow_html=True)
 
 
 def _render_sidebar() -> Tuple[bool, str]:
@@ -1790,6 +1883,7 @@ def _render_live_dashboard(is_dark: bool = True) -> None:
                 else:
                     engine.settings.nifty_expiry = exp_param
             st.session_state["active_tab_default"] = "📅 Sensex Expiry" if idx_param == "SENSEX" else "📅 Nifty Expiry"
+            st.session_state["scroll_to_expiry_tabs"] = True
             st.session_state.pop(f"{idx_param.lower()}_basket_feedback", None)
             snap = engine.get_snapshot()
         except ValueError:
@@ -1938,7 +2032,7 @@ def _render_live_dashboard(is_dark: bool = True) -> None:
             st.progress(progress, text=f"Progress to next ₹{step:,.0f} milestone: ₹{max(0.0, peak):,.0f} / ₹{next_target:,.0f}")
 
         st.divider()
-        leg_hdr_col, csv_btn_col, pdf_dl_col, pdf_btn_col = st.columns([4.4, 1.4, 1.4, 1.4])
+        leg_hdr_col, csv_btn_col = st.columns([6.5, 1.5])
         with leg_hdr_col:
             st.subheader("📋 Strategy Legs (Hedges & ATM Straddles)")
         with csv_btn_col:
@@ -1950,31 +2044,6 @@ def _render_live_dashboard(is_dark: bool = True) -> None:
                     mime="text/csv",
                     key="download_legs_csv",
                     width="stretch",
-                )
-        with pdf_dl_col:
-            st.download_button(
-                label="📥 Download PDF",
-                data=lambda: generate_dashboard_pdf(snap, _compute_window_pnl_rows(snap["legs"], snap)),
-                file_name=f"darshan_straddle_{datetime.now(IST).strftime('%Y-%m-%d_%H%M%S')}.pdf",
-                mime="application/pdf",
-                key="download_dashboard_pdf_btn",
-                width="stretch",
-            )
-        with pdf_btn_col:
-            if st.button("📄 Save as PDF", key="save_dashboard_pdf_btn", width="stretch"):
-                default_name = f"darshan_straddle_{datetime.now(IST).strftime('%Y-%m-%d_%H%M%S')}.pdf"
-                st.session_state["pdf_dialog_path"] = str(REPORTS_DIR / default_name)
-                _show_save_pdf_dialog(snap)
-        if st.session_state.get("last_saved_pdf"):
-            saved_p = Path(str(st.session_state["last_saved_pdf"]))
-            st.success(f"PDF saved to: `{saved_p}`")
-            if saved_p.exists() and saved_p.is_file():
-                st.download_button(
-                    label=f"⬇️ Download {saved_p.name} to PC",
-                    data=saved_p.read_bytes(),
-                    file_name=saved_p.name,
-                    mime="application/pdf",
-                    key="download_last_saved_pdf_btn",
                 )
         if snap["legs"]:
             _render_strategy_legs_table(snap["legs"])
@@ -2015,10 +2084,17 @@ def _render_live_dashboard(is_dark: bool = True) -> None:
                 st.info("No paper orders placed yet today.")
         else:
             st.subheader("🔴 Kotak Neo Live Order Book & Positions")
-            if st.button("Refresh Kotak Orders & Positions"):
-                st.rerun()
-            orders = engine.kotak.get_order_book()
-            positions = engine.kotak.get_positions()
+            force_bk = st.button("Refresh Kotak Orders & Positions", key="refresh_kotak_orders_btn")
+            now_bk_ts = pytime.time()
+            bk_cache = st.session_state.get("kotak_book_cache")
+            if force_bk or not bk_cache or (now_bk_ts - bk_cache.get("ts", 0.0)) >= 5.0:
+                orders = engine.kotak.get_order_book()
+                positions = engine.kotak.get_positions()
+                bk_cache = {"ts": now_bk_ts, "orders": orders, "positions": positions}
+                st.session_state["kotak_book_cache"] = bk_cache
+            else:
+                orders = bk_cache["orders"]
+                positions = bk_cache["positions"]
             st.markdown("**Order Report**")
             st.dataframe(pd.DataFrame(orders) if orders else pd.DataFrame(), width="stretch")
             st.markdown("**Net Positions**")
@@ -2046,6 +2122,52 @@ def _render_live_dashboard(is_dark: bool = True) -> None:
 | **Window Exit** | Cancel pending SL orders & square off open straddle legs | Cancel pending SL orders & square off open straddle legs |
 | **Lock & Trail** | Disabled | Every ₹2,000 MTM profit → Lock ₹1,000 profit floor |
             """
+        )
+
+    if st.session_state.pop("scroll_to_expiry_tabs", False):
+        _render_html_iframe(
+            """
+            <script>
+            (function() {
+                function scrollToTabBar() {
+                    try {
+                        var win = window.parent;
+                        var doc = win.document;
+                        var tabList = doc.querySelector('[data-baseweb="tab-list"]');
+                        if (!tabList) return;
+                        var tRect = tabList.getBoundingClientRect();
+                        var candidates = [
+                            doc.querySelector('[data-testid="stAppViewContainer"]'),
+                            doc.querySelector('[data-testid="stMain"]'),
+                            doc.querySelector('section.main'),
+                            doc.documentElement,
+                            doc.body
+                        ];
+                        for (var i = 0; i < candidates.length; i++) {
+                            var el = candidates[i];
+                            if (el && el.scrollHeight > el.clientHeight + 20) {
+                                var cTop = (el === doc.documentElement || el === doc.body)
+                                    ? 0
+                                    : el.getBoundingClientRect().top;
+                                var delta = tRect.top - cTop - 6;
+                                if (Math.abs(delta) > 8) {
+                                    el.scrollTop = Math.max(0, el.scrollTop + delta);
+                                }
+                            }
+                        }
+                        if (Math.abs(tRect.top - 52) > 12) {
+                            win.scrollBy(0, tRect.top - 52);
+                        }
+                    } catch (e) {}
+                }
+                scrollToTabBar();
+                setTimeout(scrollToTabBar, 80);
+                setTimeout(scrollToTabBar, 250);
+                setTimeout(scrollToTabBar, 550);
+            })();
+            </script>
+            """,
+            height=1,
         )
 
 
