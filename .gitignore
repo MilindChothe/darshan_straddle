@@ -1,6 +1,5 @@
 # Secrets & credentials (CRITICAL — never commit)
 .env
-.env.*
 !.env.example
 .streamlit/secrets.toml
 
