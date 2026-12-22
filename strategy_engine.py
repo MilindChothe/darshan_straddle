@@ -9,7 +9,7 @@ import threading
 import time as pytime
 import uuid
 from dataclasses import asdict, dataclass, field
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -1692,3 +1692,387 @@ class StraddleEngine:
                 "paper_orders": self.paper_broker.to_dicts(),
                 "logs": list(reversed(self.state.logs[-100:])),
             }
+
+    def run_backtest(
+        self,
+        target_date: Optional[date] = None,
+        index_choice: str = "BOTH",
+        nifty_lots: Optional[int] = None,
+        sensex_lots: Optional[int] = None,
+        nifty_expiry: Optional[str] = None,
+        sensex_expiry: Optional[str] = None,
+        use_simulated_fallback: bool = True,
+    ) -> Dict[str, Any]:
+        """Replay today's (or selected date's) intraday rules over 1-min historical candles."""
+        bt_date = target_date or datetime.now(IST).date()
+        choice = (index_choice or "BOTH").upper()
+        if choice == "BOTH":
+            target_cfgs = [INDEX_CONFIGS["NIFTY"], INDEX_CONFIGS["SENSEX"]]
+        elif choice == "AUTO":
+            target_cfgs = [c for c in INDEX_CONFIGS.values() if bt_date.weekday() in c.active_weekdays]
+            if not target_cfgs:
+                target_cfgs = [INDEX_CONFIGS["NIFTY"]]
+        elif choice in INDEX_CONFIGS:
+            target_cfgs = [INDEX_CONFIGS[choice]]
+        else:
+            target_cfgs = [INDEX_CONFIGS["NIFTY"], INDEX_CONFIGS["SENSEX"]]
+
+        all_legs: List[PositionLeg] = []
+        entered_windows: List[str] = []
+        completed_windows: List[str] = []
+        entered_hedges: Dict[str, bool] = {}
+        exited_hedges: Dict[str, bool] = {}
+        spot_summary: Dict[str, Dict[str, float]] = {}
+        notes: List[str] = []
+        mtm_by_min: Dict[str, float] = {}
+        kotak_spot_hits = 0
+        kotak_opt_hits = 0
+        total_opt_series = 0
+        sensex_peak_mtm = 0.0
+        sensex_locked_profit: Optional[float] = None
+        sensex_locked_out = False
+
+        for cfg in target_cfgs:
+            use_lots = max(
+                1,
+                int(
+                    (nifty_lots if cfg.name == "NIFTY" else sensex_lots)
+                    or (self.settings.nifty_lots if cfg.name == "NIFTY" else self.settings.sensex_lots)
+                ),
+            )
+            exp_override = nifty_expiry if cfg.name == "NIFTY" else sensex_expiry
+            try:
+                exp_date = date.fromisoformat(exp_override) if exp_override else None
+            except ValueError:
+                exp_date = None
+
+            raw_spot = self.kotak.fetch_historical_1min_candles(
+                cfg.index_segment, cfg.index_quote_symbol, bt_date
+            )
+            if raw_spot:
+                kotak_spot_hits += 1
+                spot_map: Dict[str, Dict[str, float]] = {c["hhmm"]: c for c in raw_spot}
+            elif use_simulated_fallback:
+                spot_map = {}
+                base_s = 24520.0 if cfg.name == "NIFTY" else 80540.0
+                seed_rng = __import__("random").Random(bt_date.toordinal() + (17 if cfg.name == "NIFTY" else 53))
+                cur_t = datetime.combine(bt_date, time(9, 15), tzinfo=IST)
+                end_t = datetime.combine(bt_date, time(15, 29), tzinfo=IST)
+                step_scale = 9.0 if cfg.name == "NIFTY" else 28.0
+                cur_px = base_s
+                while cur_t <= end_t:
+                    o_px = round(cur_px, 2)
+                    d1 = seed_rng.uniform(-step_scale, step_scale)
+                    c_px = round(max(1000.0, o_px + d1), 2)
+                    h_px = round(max(o_px, c_px) + seed_rng.uniform(0.0, step_scale * 0.4), 2)
+                    l_px = round(min(o_px, c_px) - seed_rng.uniform(0.0, step_scale * 0.4), 2)
+                    hhmm = cur_t.strftime("%H:%M")
+                    spot_map[hhmm] = {"hhmm": hhmm, "open": o_px, "high": h_px, "low": l_px, "close": c_px}
+                    cur_px = c_px
+                    cur_t += timedelta(minutes=1)
+                notes.append(f"{cfg.name}: Kotak 1-min spot unavailable for {bt_date}; used simulated spot path.")
+            else:
+                notes.append(f"{cfg.name}: No 1-min spot data returned for {bt_date} (holiday or disconnected).")
+                continue
+
+            if not spot_map:
+                notes.append(f"{cfg.name}: Empty spot candle series for {bt_date}.")
+                continue
+
+            ordered_mins = sorted(spot_map.keys())
+            spot_summary[cfg.name] = {
+                "open": spot_map[ordered_mins[0]]["open"],
+                "high": max(spot_map[m]["high"] for m in ordered_mins),
+                "low": min(spot_map[m]["low"] for m in ordered_mins),
+                "close": spot_map[ordered_mins[-1]]["close"],
+            }
+
+            contracts = self.kotak.get_option_chain_contracts(cfg, expiry=exp_date, as_of_date=bt_date)
+            by_key: Dict[tuple[int, str], OptionContract] = {
+                (int(round(c.strike)), c.option_type.upper()): c for c in contracts
+            }
+            resolved_exp = contracts[0].expiry if contracts else (exp_date or self.sim_feed.nearest_weekly_expiry(cfg, today=bt_date))
+
+            opt_candle_cache: Dict[str, Dict[str, Dict[str, float]]] = {}
+
+            def _get_opt_candles(contract: OptionContract) -> Dict[str, Dict[str, float]]:
+                nonlocal kotak_opt_hits, total_opt_series
+                if contract.token in opt_candle_cache:
+                    return opt_candle_cache[contract.token]
+                total_opt_series += 1
+                candles: List[Dict[str, Any]] = []
+                if not contract.token.startswith("SIM_"):
+                    candles = self.kotak.fetch_historical_1min_candles(cfg.fo_segment, contract.token, bt_date)
+                if candles:
+                    kotak_opt_hits += 1
+                    cmap = {c["hhmm"]: c for c in candles}
+                elif use_simulated_fallback:
+                    cmap = {}
+                    is_call = contract.option_type.upper() == "CE"
+                    vol = 0.14
+                    for hhmm_m in ordered_mins:
+                        s_bar = spot_map[hhmm_m]
+                        hh_i, mm_i = int(hhmm_m[:2]), int(hhmm_m[3:])
+                        bar_dt = datetime.combine(bt_date, time(hh_i, mm_i), tzinfo=IST)
+                        exp_dt = datetime.combine(resolved_exp, time(15, 30), tzinfo=IST)
+                        t_yr = max(60.0, (exp_dt - bar_dt).total_seconds()) / (365.0 * 86400.0)
+                        op = round_to_tick(max(0.05, _black76_price(s_bar["open"], contract.strike, t_yr, vol, is_call)), 0.05)
+                        cl = round_to_tick(max(0.05, _black76_price(s_bar["close"], contract.strike, t_yr, vol, is_call)), 0.05)
+                        p_hi = round_to_tick(max(op, cl, _black76_price(s_bar["high"] if is_call else s_bar["low"], contract.strike, t_yr, vol, is_call)), 0.05)
+                        p_lo = round_to_tick(max(0.05, min(op, cl, _black76_price(s_bar["low"] if is_call else s_bar["high"], contract.strike, t_yr, vol, is_call))), 0.05)
+                        cmap[hhmm_m] = {"hhmm": hhmm_m, "open": op, "high": p_hi, "low": p_lo, "close": cl}
+                else:
+                    cmap = {}
+                opt_candle_cache[contract.token] = cmap
+                return cmap
+
+            def _resolve_bt_contract(strike: int, opt_type: str) -> OptionContract:
+                c = by_key.get((int(strike), opt_type.upper()))
+                if c:
+                    return c
+                return self.sim_feed.build_contract(cfg, strike, opt_type, expiry=resolved_exp)
+
+            def _entry_bar(cmap: Dict[str, Dict[str, float]], target_hhmm: str) -> Optional[Dict[str, float]]:
+                if target_hhmm in cmap:
+                    return cmap[target_hhmm]
+                # Thin OTM option may print slightly after target minute; accept up to +3 mins
+                t_dt = datetime.strptime(target_hhmm, "%H:%M")
+                for delta_m in range(1, 4):
+                    probe = (t_dt + timedelta(minutes=delta_m)).strftime("%H:%M")
+                    if probe in cmap:
+                        return cmap[probe]
+                prevs = [m for m in sorted(cmap.keys()) if m < target_hhmm]
+                return cmap[prevs[-1]] if prevs else None
+
+            idx_legs: List[PositionLeg] = []
+            leg_candles: Dict[str, Dict[str, Dict[str, float]]] = {}
+            window_by_idx = {w.index: w for w in cfg.windows}
+
+            # 1. Hedge Buy at 09:16
+            hedge_hhmm = cfg.hedge_entry.strftime("%H:%M")
+            hedge_spot_bar = _entry_bar(spot_map, hedge_hhmm)
+            if hedge_spot_bar:
+                h_spot = hedge_spot_bar["open"]
+                h_atm = nearest_atm_strike(h_spot, cfg.strike_step)
+                h_mode = self.settings.nifty_hedge_mode if cfg.name == "NIFTY" else self.settings.sensex_hedge_mode
+                h_val = self.settings.nifty_hedge_value if cfg.name == "NIFTY" else self.settings.sensex_hedge_value
+                h_exp_dt = datetime.combine(resolved_exp, time(15, 30), tzinfo=IST)
+                h_bar_dt = datetime.combine(bt_date, cfg.hedge_entry, tzinfo=IST)
+                h_tyr = max(60.0, (h_exp_dt - h_bar_dt).total_seconds()) / (365.0 * 86400.0)
+
+                for opt_type in ("CE", "PE"):
+                    if h_mode == "STRIKE_OFFSET":
+                        steps = int(round(h_val))
+                        h_strike = h_atm + steps * cfg.strike_step if opt_type == "CE" else h_atm - steps * cfg.strike_step
+                        h_contract = _resolve_bt_contract(h_strike, opt_type)
+                    else:
+                        # Narrow to 3 candidates nearest target premium via Black-76, then pick best at 09:16 candle
+                        is_c = opt_type == "CE"
+                        cands = []
+                        for stp in range(2, 46):
+                            sk = h_atm + stp * cfg.strike_step if is_c else h_atm - stp * cfg.strike_step
+                            theo = _black76_price(h_spot, sk, h_tyr, 0.14, is_c)
+                            cands.append((abs(theo - h_val), sk))
+                        cands.sort()
+                        best_c = None
+                        best_diff = float("inf")
+                        for _, sk in cands[:3]:
+                            cand_c = _resolve_bt_contract(sk, opt_type)
+                            cand_map = _get_opt_candles(cand_c)
+                            cand_bar = _entry_bar(cand_map, hedge_hhmm)
+                            if cand_bar and cand_bar["open"] > 0:
+                                diff = abs(cand_bar["open"] - h_val)
+                                if diff < best_diff:
+                                    best_diff = diff
+                                    best_c = cand_c
+                        h_contract = best_c or _resolve_bt_contract(cands[0][1], opt_type)
+
+                    h_cmap = _get_opt_candles(h_contract)
+                    hbar = _entry_bar(h_cmap, hedge_hhmm)
+                    if hbar and hbar["open"] > 0:
+                        epx = round_to_tick(hbar["open"], 0.05)
+                        leg = PositionLeg(
+                            leg_id=uuid.uuid4().hex[:10],
+                            index_name=cfg.name,
+                            role="HEDGE",
+                            window_index=0,
+                            option_type=opt_type,
+                            strike=h_contract.strike,
+                            trading_symbol=h_contract.trading_symbol,
+                            token=h_contract.token,
+                            exchange_segment=h_contract.exchange_segment,
+                            side="BUY",
+                            quantity=use_lots * h_contract.lot_size,
+                            entry_time=f"{hedge_hhmm}:00",
+                            entry_price=epx,
+                            current_ltp=epx,
+                            sl_trigger=0.0,
+                            entry_order_id=f"BT-{cfg.name[0]}H{opt_type}",
+                            expiry=h_contract.expiry.isoformat(),
+                        )
+                        idx_legs.append(leg)
+                        leg_candles[leg.leg_id] = h_cmap
+                        entered_hedges[cfg.name] = True
+
+            # 2. Schedule ATM Straddles for each window
+            for w in cfg.windows:
+                w_start = w.start.strftime("%H:%M")
+                if w_start > ordered_mins[-1]:
+                    continue
+                sbar = _entry_bar(spot_map, w_start)
+                if not sbar:
+                    continue
+                w_spot = sbar["open"]
+                w_atm = nearest_atm_strike(w_spot, cfg.strike_step)
+                w_key = f"{cfg.name}_{w.index}"
+                w_entered = False
+                for opt_type in ("CE", "PE"):
+                    sc = _resolve_bt_contract(w_atm, opt_type)
+                    scmap = _get_opt_candles(sc)
+                    obar = _entry_bar(scmap, w_start)
+                    if not obar or obar["open"] <= 0:
+                        continue
+                    epx = round_to_tick(obar["open"], 0.05)
+                    sl_trig = round_to_tick(epx * (1.0 + cfg.straddle_sl_pct), 0.05)
+                    leg = PositionLeg(
+                        leg_id=uuid.uuid4().hex[:10],
+                        index_name=cfg.name,
+                        role="STRADDLE",
+                        window_index=w.index,
+                        option_type=opt_type,
+                        strike=sc.strike,
+                        trading_symbol=sc.trading_symbol,
+                        token=sc.token,
+                        exchange_segment=sc.exchange_segment,
+                        side="SELL",
+                        quantity=use_lots * sc.lot_size,
+                        entry_time=f"{w_start}:00",
+                        entry_price=epx,
+                        current_ltp=epx,
+                        sl_trigger=sl_trig,
+                        sl_order_id=f"BT-SL-{cfg.name[0]}{w.index}{opt_type}",
+                        entry_order_id=f"BT-{cfg.name[0]}W{w.index}{opt_type}",
+                        expiry=sc.expiry.isoformat(),
+                    )
+                    idx_legs.append(leg)
+                    leg_candles[leg.leg_id] = scmap
+                    w_entered = True
+                if w_entered:
+                    entered_windows.append(w_key)
+
+            # 3. Minute-by-minute replay (09:16 .. EOD)
+            hedge_exit_hhmm = cfg.hedge_exit.strftime("%H:%M")
+            lock_step = self.settings.sensex_lock_step
+            lock_amount = self.settings.sensex_lock_amount
+            for hhmm in ordered_mins:
+                if hhmm < hedge_hhmm:
+                    continue
+                for leg in idx_legs:
+                    if leg.entry_time[:5] > hhmm or leg.status != "OPEN":
+                        continue
+                    bar = leg_candles.get(leg.leg_id, {}).get(hhmm)
+                    if bar and bar["close"] > 0:
+                        leg.current_ltp = round_to_tick(bar["close"], 0.05)
+
+                    if leg.role == "STRADDLE":
+                        w = window_by_idx[leg.window_index]
+                        w_end = w.end.strftime("%H:%M")
+                        if hhmm < w_end:
+                            if bar and bar["high"] >= leg.sl_trigger > 0:
+                                fill = bar["open"] if bar["open"] >= leg.sl_trigger else leg.sl_trigger
+                                leg.exit_price = round_to_tick(fill, 0.05)
+                                leg.current_ltp = leg.exit_price
+                                leg.exit_time = f"{hhmm}:00"
+                                leg.exit_reason = "SL_HIT"
+                                leg.status = "SL_HIT"
+                        else:
+                            fill = bar["open"] if (bar and bar["open"] > 0) else leg.current_ltp
+                            leg.exit_price = round_to_tick(fill, 0.05)
+                            leg.current_ltp = leg.exit_price
+                            leg.exit_time = f"{hhmm}:00"
+                            leg.exit_reason = "WINDOW_EXIT"
+                            leg.status = "EXITED"
+                            w_key = f"{cfg.name}_{w.index}"
+                            if w_key not in completed_windows:
+                                completed_windows.append(w_key)
+                    elif leg.role == "HEDGE" and hhmm >= hedge_exit_hhmm:
+                        fill = bar["open"] if (bar and bar["open"] > 0) else leg.current_ltp
+                        leg.exit_price = round_to_tick(fill, 0.05)
+                        leg.current_ltp = leg.exit_price
+                        leg.exit_time = f"{hhmm}:00"
+                        leg.exit_reason = "HEDGE_EXIT"
+                        leg.status = "EXITED"
+                        exited_hedges[cfg.name] = True
+
+                # Check SENSEX Lock & Trail at this minute
+                active_idx_legs = [l for l in idx_legs if l.entry_time[:5] <= hhmm]
+                cur_idx_mtm = round(sum(l.mtm() for l in active_idx_legs), 2)
+                if cfg.lock_trail_enabled and not sensex_locked_out:
+                    if cur_idx_mtm > sensex_peak_mtm:
+                        sensex_peak_mtm = cur_idx_mtm
+                        if lock_step > 0 and sensex_peak_mtm >= lock_step:
+                            steps_reached = int(sensex_peak_mtm // lock_step)
+                            new_lock = round(steps_reached * lock_amount, 2)
+                            if sensex_locked_profit is None or new_lock > sensex_locked_profit:
+                                sensex_locked_profit = new_lock
+                    if sensex_locked_profit is not None and cur_idx_mtm <= sensex_locked_profit:
+                        sensex_locked_out = True
+                        for leg in idx_legs:
+                            if leg.status == "OPEN" and leg.entry_time[:5] <= hhmm:
+                                leg.exit_price = leg.current_ltp
+                                leg.exit_time = f"{hhmm}:00"
+                                leg.exit_reason = "LOCK_TRAIL_EXIT"
+                                leg.status = "EXITED"
+                        for w in cfg.windows:
+                            wk = f"{cfg.name}_{w.index}"
+                            if wk in entered_windows and wk not in completed_windows:
+                                completed_windows.append(wk)
+                        exited_hedges[cfg.name] = True
+
+                # Keep completed_windows synced if both legs hit SL before window end
+                for w in cfg.windows:
+                    wk = f"{cfg.name}_{w.index}"
+                    if wk in entered_windows and wk not in completed_windows:
+                        w_legs = [l for l in idx_legs if l.role == "STRADDLE" and l.window_index == w.index]
+                        if w_legs and all(l.status != "OPEN" for l in w_legs):
+                            if hhmm >= w.end.strftime("%H:%M"):
+                                completed_windows.append(wk)
+
+                mtm_by_min[hhmm] = round(mtm_by_min.get(hhmm, 0.0) + round(sum(l.mtm() for l in active_idx_legs), 2), 2)
+
+            all_legs.extend(idx_legs)
+
+        leg_dicts = [asdict(l) | {"mtm": l.mtm()} for l in all_legs]
+        nifty_mtm = round(sum(l["mtm"] for l in leg_dicts if l["index_name"] == "NIFTY"), 2)
+        sensex_mtm = round(sum(l["mtm"] for l in leg_dicts if l["index_name"] == "SENSEX"), 2)
+        total_mtm = round(nifty_mtm + sensex_mtm, 2)
+        mtm_history = [{"time": t, "mtm": m} for t, m in sorted(mtm_by_min.items())]
+
+        if kotak_spot_hits > 0 and kotak_opt_hits == total_opt_series and total_opt_series > 0:
+            data_src = "KOTAK 1-MIN HISTORICAL"
+        elif kotak_spot_hits > 0 or kotak_opt_hits > 0:
+            data_src = f"MIXED (Kotak {kotak_opt_hits}/{total_opt_series} options + Fallback)"
+        else:
+            data_src = "SIMULATED (Offline Fallback)"
+
+        return {
+            "date": bt_date.isoformat(),
+            "weekday": bt_date.strftime("%A"),
+            "data_source": data_src,
+            "active_indices": [c.name for c in target_cfgs],
+            "active_index": " + ".join(c.name for c in target_cfgs),
+            "spot_summary": spot_summary,
+            "legs": leg_dicts,
+            "mtm_history": mtm_history,
+            "nifty_mtm": nifty_mtm,
+            "sensex_mtm": sensex_mtm,
+            "total_mtm": total_mtm,
+            "entered_windows": entered_windows,
+            "completed_windows": completed_windows,
+            "entered_hedges": entered_hedges,
+            "exited_hedges": exited_hedges,
+            "sensex_peak_mtm": round(sensex_peak_mtm, 2),
+            "sensex_locked_profit": sensex_locked_profit,
+            "sensex_locked_out": sensex_locked_out,
+            "notes": notes,
+        }

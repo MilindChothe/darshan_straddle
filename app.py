@@ -1566,6 +1566,98 @@ def _render_expiry_tab(index_name: str, snap: Dict[str, Any], is_dark: bool) -> 
     st.markdown("<div style='height:240px;'></div>", unsafe_allow_html=True)
 
 
+def _render_backtest_tab(snap: Dict[str, Any], is_dark: bool) -> None:
+    """Render Backtest controls, KPIs, trade-by-trade table, window P/L, and 1-min MTM chart."""
+    st.subheader("⏪ Intraday Backtest (1-Min Historical Replay)")
+    today_d = datetime.now(IST).date()
+
+    c1, c2, c3, c4, c5 = st.columns([1.6, 1.4, 1.1, 1.1, 1.8])
+    bt_date = c1.date_input("Trade Date", value=today_d, max_value=today_d, key="bt_date_input")
+    bt_idx = c2.selectbox("Index", ["BOTH", "NIFTY", "SENSEX", "AUTO"], index=0, key="bt_index_select")
+    bt_nf_lots = int(
+        c3.number_input("NIFTY Lots", min_value=1, max_value=100, value=int(engine.settings.nifty_lots), step=1, key="bt_nf_lots")
+    )
+    bt_sx_lots = int(
+        c4.number_input("SENSEX Lots", min_value=1, max_value=100, value=int(engine.settings.sensex_lots), step=1, key="bt_sx_lots")
+    )
+    c5.markdown("<div style='height: 26px;'></div>", unsafe_allow_html=True)
+    if c5.button("🚀 Backtest Trade", key="run_backtest_btn", type="primary", width="stretch"):
+        with st.spinner(f"Fetching 1-min candles & simulating {bt_date.isoformat()}..."):
+            st.session_state["backtest_result"] = engine.run_backtest(
+                target_date=bt_date,
+                index_choice=bt_idx,
+                nifty_lots=bt_nf_lots,
+                sensex_lots=bt_sx_lots,
+                nifty_expiry=engine.settings.nifty_expiry,
+                sensex_expiry=engine.settings.sensex_expiry,
+                use_simulated_fallback=True,
+            )
+
+    bt = st.session_state.get("backtest_result")
+    if not bt:
+        st.info("Click **🚀 Backtest Trade** above (or **⏪ Backtest Today** at top) to replay today's entries, SLs, exits, and P/L.")
+        return
+
+    st.caption(
+        f"**Date:** {bt['date']} ({bt['weekday']}) &nbsp;•&nbsp; "
+        f"**Indices:** {bt['active_index']} &nbsp;•&nbsp; "
+        f"**Data Source:** `{bt['data_source']}`"
+    )
+    for note in bt.get("notes", []):
+        st.warning(note)
+
+    # Spot OHLC strip
+    spot_sum = bt.get("spot_summary") or {}
+    if spot_sum:
+        sp_cols = st.columns(len(spot_sum))
+        for i, (iname, ohlc) in enumerate(spot_sum.items()):
+            sp_cols[i].caption(
+                f"**{iname} Spot:** O `{ohlc['open']:,.2f}` | H `{ohlc['high']:,.2f}` | "
+                f"L `{ohlc['low']:,.2f}` | C `{ohlc['close']:,.2f}`"
+            )
+
+    legs = bt.get("legs", [])
+    total_trades = len(legs)
+    sl_hits = sum(1 for l in legs if l.get("status") == "SL_HIT")
+    winners = sum(1 for l in legs if float(l.get("mtm", 0.0)) > 0)
+    win_rate = (winners / total_trades * 100.0) if total_trades > 0 else 0.0
+    mtm_vals = [float(p.get("mtm", 0.0)) for p in bt.get("mtm_history", [])]
+    peak_mtm = max(mtm_vals) if mtm_vals else 0.0
+    min_mtm = min(mtm_vals) if mtm_vals else 0.0
+
+    k1, k2, k3, k4, k5 = st.columns([1.2, 1.2, 1.2, 1.4, 1.2])
+    k1.metric("Total Legs", f"{total_trades}", delta=f"Win: {win_rate:.0f}% | SL Hits: {sl_hits}", delta_color="off")
+    k2.metric("NIFTY P/L", f"₹{bt['nifty_mtm']:,.2f}")
+    k3.metric("SENSEX P/L", f"₹{bt['sensex_mtm']:,.2f}")
+    k4.metric(
+        "Total Backtest P/L",
+        f"₹{bt['total_mtm']:,.2f}",
+        delta=f"Peak ₹{peak_mtm:,.0f} / Low ₹{min_mtm:,.0f}",
+        delta_color="normal" if bt["total_mtm"] >= 0 else "inverse",
+    )
+    with k5:
+        st.markdown("<div style='height: 18px;'></div>", unsafe_allow_html=True)
+        if legs:
+            st.download_button(
+                label="📥 Backtest CSV",
+                data=lambda: _build_legs_csv(legs, bt),
+                file_name=f"darshan_backtest_{bt['date']}.csv",
+                mime="text/csv",
+                key="download_backtest_csv_btn",
+                width="stretch",
+            )
+
+    if legs:
+        st.markdown("#### 📋 Simulated Trades (Entry, Exit, SL & P/L)")
+        _render_strategy_legs_table(legs)
+        st.markdown("#### 📊 Backtest Window-wise P/L")
+        _render_window_pnl_summary(legs, bt)
+        st.markdown("#### 📈 1-Min Backtest MTM Curve")
+        _render_mtm_chart(bt.get("mtm_history", []), float(bt["total_mtm"]), is_dark=is_dark)
+    else:
+        st.info("No trades generated for this date and index selection.")
+
+
 def _render_sidebar() -> Tuple[bool, str]:
     st.sidebar.title("⚙️ Kotak Neo & Controls")
     theme_choice = st.sidebar.radio(
@@ -1893,7 +1985,7 @@ def _render_live_dashboard(is_dark: bool = True) -> None:
     # Header status banner + top-level Start/Stop controls
     status_badge = "🟢 RUNNING" if snap["running"] else "🟡 STOPPED"
     mode_badge = "🧪 PAPER" if snap["trade_mode"] == "PAPER" else "🔴 LIVE"
-    hdr_col, btn_col1, btn_col2 = st.columns([6, 1.5, 1.5])
+    hdr_col, btn_col1, btn_col2, btn_col3 = st.columns([5.3, 1.3, 1.2, 1.4])
     with hdr_col:
         st.markdown(
             f"### 📊 Darshan Straddle Dashboard &nbsp;|&nbsp; `{mode_badge}` &nbsp;|&nbsp; `{status_badge}`"
@@ -1916,6 +2008,20 @@ def _render_live_dashboard(is_dark: bool = True) -> None:
     with btn_col2:
         if st.button("🔄 Tick Now", key="top_tick_btn", width="stretch"):
             engine.tick(execute_strategy=True)
+            st.rerun()
+    with btn_col3:
+        if st.button("⏪ Backtest Today", key="top_backtest_btn", width="stretch"):
+            with st.spinner("Backtesting today's trades..."):
+                st.session_state["backtest_result"] = engine.run_backtest(
+                    target_date=datetime.now(IST).date(),
+                    index_choice=snap.get("strategy_indices", "AUTO") if snap.get("strategy_indices") != "AUTO" else "BOTH",
+                    nifty_lots=engine.settings.nifty_lots,
+                    sensex_lots=engine.settings.sensex_lots,
+                    nifty_expiry=engine.settings.nifty_expiry,
+                    sensex_expiry=engine.settings.sensex_expiry,
+                    use_simulated_fallback=True,
+                )
+            st.session_state["active_tab_default"] = "⏪ Backtest"
             st.rerun()
 
     if not snap["running"]:
@@ -2001,12 +2107,13 @@ def _render_live_dashboard(is_dark: bool = True) -> None:
         "📌 Live Strategy & Positions",
         "📅 Nifty Expiry",
         "📅 Sensex Expiry",
+        "⏪ Backtest",
         "🧾 Orders & Broker",
         "📜 Execution Logs",
         "📘 Strategy Rules",
     ]
     default_tab = st.session_state.pop("active_tab_default", None)
-    tab1, tab_exp, tab_sensex_exp, tab2, tab3, tab4 = st.tabs(tab_names, default=default_tab)
+    tab1, tab_exp, tab_sensex_exp, tab_bt, tab2, tab3, tab4 = st.tabs(tab_names, default=default_tab)
 
     with tab1:
         # Sensex Lock & Trail Monitor
@@ -2070,6 +2177,9 @@ def _render_live_dashboard(is_dark: bool = True) -> None:
 
     with tab_sensex_exp:
         _render_expiry_tab("SENSEX", snap, is_dark=is_dark)
+
+    with tab_bt:
+        _render_backtest_tab(snap, is_dark=is_dark)
 
     with tab2:
         if snap["trade_mode"] == "PAPER":

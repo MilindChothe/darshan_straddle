@@ -6,6 +6,7 @@ import inspect
 import io
 import ipaddress
 import logging
+import os
 import re
 import threading
 import time as pytime
@@ -127,6 +128,9 @@ class KotakNeoBroker:
         self.last_login_time: Optional[datetime] = None
         self.last_error: str = ""
         self._api_lock = threading.RLock()
+        self._md_client: Any = None
+        self._hist_cache: Dict[str, List[Dict[str, Any]]] = {}
+        self._last_hist_ts: float = 0.0
         self._scrip_cache: Dict[str, pd.DataFrame] = {}
         self._cached_ip: str = ""
         self._cached_ip_source: str = ""
@@ -253,9 +257,10 @@ class KotakNeoBroker:
             logger.exception("Kotak Neo login failed")
             return False, f"Kotak Neo login error: {exc}"
 
-    def _install_safe_rest_wrapper(self) -> None:
+    def _install_safe_rest_wrapper(self, target_client: Any = None) -> None:
         """Serialize concurrent NeoAPI REST calls and reset stale sockets on transient GET WinError 10035."""
-        api_client = getattr(self.client, "api_client", None)
+        cli = target_client or self.client
+        api_client = getattr(cli, "api_client", None)
         rest_client = getattr(api_client, "rest_client", None)
         orig_request = getattr(rest_client, "request", None)
         if rest_client is None or orig_request is None or getattr(rest_client, "_ds_wrapped", False):
@@ -293,6 +298,39 @@ class KotakNeoBroker:
 
         rest_client.request = safe_request
         rest_client._ds_wrapped = True
+
+    def _ensure_market_data_client(self) -> Any:
+        """Return active NeoAPI client or a lightweight consumer-key client for market/historical data."""
+        if self.client is not None and self.is_logged_in:
+            return self.client
+        if self._md_client is not None:
+            return self._md_client
+
+        ck = os.getenv("KOTAK_CONSUMER_KEY", "").strip()
+        if not ck:
+            return self.client
+        try:
+            from neo_api_client import NeoAPI
+
+            init_sig = inspect.signature(NeoAPI.__init__)
+            kw: Dict[str, Any] = {"environment": self.environment or "prod"}
+            if "consumer_key" in init_sig.parameters:
+                kw["consumer_key"] = ck
+            if "http2" in init_sig.parameters:
+                kw["http2"] = False
+            if "timeout" in init_sig.parameters:
+                kw["timeout"] = 15.0
+            if "transport" in init_sig.parameters:
+                try:
+                    kw["transport"] = httpx.HTTPTransport(local_address="0.0.0.0", http2=False, retries=1)
+                except Exception:
+                    kw["transport"] = httpx.HTTPTransport(local_address="0.0.0.0")
+            self._md_client = NeoAPI(**kw)
+            self._install_safe_rest_wrapper(self._md_client)
+            return self._md_client
+        except Exception as exc:
+            logger.debug("Market-data NeoAPI init failed: %s", exc)
+            return self.client
 
     def logout(self) -> None:
         """Close the active Kotak Neo session."""
@@ -390,18 +428,97 @@ class KotakNeoBroker:
                 logger.warning("Option full quote batch error (%s): %s", exchange_segment, exc)
         return quotes
 
-    def _download_scrip_csv(self, exchange_segment: str) -> Optional[Path]:
-        """Download and cache today's scrip master CSV for an F&O segment."""
+    def fetch_historical_1min_candles(
+        self,
+        exchange_segment: str,
+        token_or_symbol: str,
+        trade_date: date,
+    ) -> List[Dict[str, Any]]:
+        """Fetch 1-minute historical OHLCV candles for a single IST trading date."""
+        date_str = trade_date.isoformat()
+        cache_key = f"{exchange_segment}|{token_or_symbol}|{date_str}"
+        if cache_key in self._hist_cache:
+            return list(self._hist_cache[cache_key])
+
+        cli = self._ensure_market_data_client()
+        if cli is None or not hasattr(cli, "historical_data"):
+            return []
+
+        neosymbol = f"{exchange_segment}|{token_or_symbol}"
+        for attempt in range(3):
+            # Pace historical requests to respect Kotak rate limits
+            wait = 0.40 - (pytime.time() - self._last_hist_ts)
+            if wait > 0:
+                pytime.sleep(wait)
+            self._last_hist_ts = pytime.time()
+            try:
+                resp = cli.historical_data(
+                    neosymbol=neosymbol,
+                    interval="1min",
+                    from_date=date_str,
+                    to_date=date_str,
+                )
+                if isinstance(resp, dict) and str(resp.get("code", "")) == "429":
+                    pytime.sleep(1.3 * (attempt + 1))
+                    continue
+
+                raw_candles: List[Any] = []
+                if isinstance(resp, dict):
+                    data = resp.get("data")
+                    if isinstance(data, dict):
+                        raw_candles = data.get("candles") or []
+                    elif isinstance(data, list):
+                        raw_candles = data
+                elif isinstance(resp, list):
+                    raw_candles = resp
+
+                parsed: List[Dict[str, Any]] = []
+                for row in raw_candles:
+                    if not isinstance(row, (list, tuple)) or len(row) < 5:
+                        continue
+                    ts_str = str(row[0])
+                    hhmm = ts_str[11:16] if len(ts_str) >= 16 else ""
+                    if not hhmm:
+                        continue
+                    parsed.append(
+                        {
+                            "ts": ts_str,
+                            "hhmm": hhmm,
+                            "open": float(row[1]),
+                            "high": float(row[2]),
+                            "low": float(row[3]),
+                            "close": float(row[4]),
+                            "volume": float(row[5]) if len(row) > 5 else 0.0,
+                        }
+                    )
+                if parsed:
+                    self._hist_cache[cache_key] = parsed
+                return list(parsed)
+            except Exception as exc:
+                logger.warning("Historical 1min error (%s): %s", neosymbol, exc)
+                pytime.sleep(0.5)
+        return []
+
+    def _download_scrip_csv(self, exchange_segment: str, target_date_str: Optional[str] = None) -> Optional[Path]:
+        """Download and cache today's scrip master CSV (or reuse cached file for target date)."""
         today_str = datetime.now(IST).strftime("%Y-%m-%d")
-        cache_path = CACHE_DIR / f"{exchange_segment}_{today_str}.csv"
+        use_date_str = target_date_str or today_str
+        cache_path = CACHE_DIR / f"{exchange_segment}_{use_date_str}.csv"
         if cache_path.exists() and cache_path.stat().st_size > 1000:
             return cache_path
 
-        if not self.client or not self.is_logged_in:
+        if use_date_str != today_str:
+            today_path = CACHE_DIR / f"{exchange_segment}_{today_str}.csv"
+            if today_path.exists() and today_path.stat().st_size > 1000:
+                return today_path
+
+        cli = self._ensure_market_data_client()
+        if not cli:
             return None
 
+        download_path = CACHE_DIR / f"{exchange_segment}_{today_str}.csv"
         try:
-            resp = self.client.scrip_master(exchange_segment=exchange_segment)
+            resp = cli.scrip_master(exchange_segment=exchange_segment)
             urls: List[str] = []
             if isinstance(resp, str) and resp.startswith("http"):
                 urls.append(resp)
@@ -424,21 +541,21 @@ class KotakNeoBroker:
 
             r = requests.get(target_url, timeout=30)
             r.raise_for_status()
-            cache_path.write_bytes(r.content)
-            return cache_path
+            download_path.write_bytes(r.content)
+            return download_path
         except Exception as exc:
             self.last_error = f"Scrip master download error ({exchange_segment}): {exc}"
             logger.exception("Failed downloading scrip master for %s", exchange_segment)
             return None
 
-    def get_scrip_master_df(self, exchange_segment: str) -> pd.DataFrame:
+    def get_scrip_master_df(self, exchange_segment: str, as_of_date: Optional[date] = None) -> pd.DataFrame:
         """Load and normalize the scrip master dataframe for an F&O segment."""
-        today_str = datetime.now(IST).strftime("%Y-%m-%d")
-        cache_key = f"{exchange_segment}_{today_str}"
+        date_str = as_of_date.isoformat() if as_of_date else datetime.now(IST).strftime("%Y-%m-%d")
+        cache_key = f"{exchange_segment}_{date_str}"
         if cache_key in self._scrip_cache:
             return self._scrip_cache[cache_key]
 
-        csv_path = self._download_scrip_csv(exchange_segment)
+        csv_path = self._download_scrip_csv(exchange_segment, target_date_str=date_str)
         if not csv_path or not csv_path.exists():
             return pd.DataFrame()
 
@@ -506,9 +623,11 @@ class KotakNeoBroker:
         return result
 
     @staticmethod
-    def _filter_underlying_contracts(df: pd.DataFrame, cfg: IndexStrategyConfig) -> pd.DataFrame:
+    def _filter_underlying_contracts(
+        df: pd.DataFrame, cfg: IndexStrategyConfig, min_expiry: Optional[date] = None
+    ) -> pd.DataFrame:
         """Filter scrip master rows to active CE/PE contracts for the configured index."""
-        today = datetime.now(IST).date()
+        ref_date = min_expiry or datetime.now(IST).date()
         sub = df
         if "pSymbolName" in sub.columns:
             syms = sub["pSymbolName"].astype(str).str.upper().str.strip()
@@ -527,15 +646,17 @@ class KotakNeoBroker:
             sub = sub[sub["pOptionType"].isin(["CE", "PE"])]
 
         sub = sub[sub["expiry_clean"].notna()]
-        return sub[sub["expiry_clean"] >= today]
+        return sub[sub["expiry_clean"] >= ref_date]
 
-    def get_available_expiries(self, cfg: IndexStrategyConfig) -> List[date]:
-        """Return sorted upcoming expiry dates (>= today) from the cached/live scrip master."""
-        df = self.get_scrip_master_df(cfg.fo_segment)
+    def get_available_expiries(
+        self, cfg: IndexStrategyConfig, as_of_date: Optional[date] = None
+    ) -> List[date]:
+        """Return sorted upcoming expiry dates (>= today or as_of_date) from the scrip master."""
+        df = self.get_scrip_master_df(cfg.fo_segment, as_of_date=as_of_date)
         if df.empty:
             return []
 
-        sub = self._filter_underlying_contracts(df, cfg)
+        sub = self._filter_underlying_contracts(df, cfg, min_expiry=as_of_date)
         if sub.empty:
             return []
         return sorted(sub["expiry_clean"].unique())
@@ -544,13 +665,14 @@ class KotakNeoBroker:
         self,
         cfg: IndexStrategyConfig,
         expiry: Optional[date] = None,
+        as_of_date: Optional[date] = None,
     ) -> List[OptionContract]:
-        """Return all CE/PE contracts for the nearest weekly expiry of an index."""
-        df = self.get_scrip_master_df(cfg.fo_segment)
+        """Return all CE/PE contracts for the specified or nearest weekly expiry of an index."""
+        df = self.get_scrip_master_df(cfg.fo_segment, as_of_date=as_of_date)
         if df.empty:
             return []
 
-        sub = self._filter_underlying_contracts(df, cfg)
+        sub = self._filter_underlying_contracts(df, cfg, min_expiry=as_of_date)
         if sub.empty:
             return []
 
