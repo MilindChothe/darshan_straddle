@@ -106,7 +106,19 @@
       return roundTick(base * (1 + Math.max(0, bufPct) / 100) + Math.max(0, minPts));
     }
     const floorPx = base > 0.5 ? 0.5 : 0.05;
-    return roundTick(Math.max(Math.round((base - Math.max(0, minPts)) * 10) / 10, floorPx));
+    const bufPx = base * (1 - Math.max(0, bufPct) / 100) - Math.max(0, minPts);
+    return roundTick(Math.max(bufPx, floorPx));
+  }
+
+  function fmtInrCompact(v, signed = false) {
+    const n = Number(v || 0);
+    const hasDec = Math.abs(n % 1) >= 0.005;
+    const abs = Math.abs(n).toLocaleString("en-IN", {
+      minimumFractionDigits: hasDec ? 2 : 0,
+      maximumFractionDigits: 2,
+    });
+    if (n < 0) return `-₹${abs}`;
+    return `${signed && n > 0 ? "+" : ""}₹${abs}`;
   }
 
   // ---------- SVG Charts ----------
@@ -118,8 +130,20 @@
     }
     const W = 920;
     const H = 260;
-    const pad = { l: 64, r: 22, t: 22, b: 36 };
+    const pad = { l: 64, r: 24, t: 28, b: 36 };
     const vals = points.map((p) => Number(p.total_mtm ?? p.mtm ?? 0));
+
+    let favIdx = 0;
+    let advIdx = 0;
+    for (let i = 1; i < vals.length; i++) {
+      if (vals[i] > vals[favIdx]) favIdx = i;
+      if (vals[i] < vals[advIdx]) advIdx = i;
+    }
+    const favVal = vals[favIdx];
+    const advVal = vals[advIdx];
+    const favTime = points[favIdx]?.time || "—";
+    const advTime = points[advIdx]?.time || "—";
+
     let minV = Math.min(0, ...vals);
     let maxV = Math.max(0, ...vals);
     if (maxV - minV < 100) {
@@ -140,6 +164,7 @@
       `${lineD} L${coords[coords.length - 1][0].toFixed(1)},${yZero.toFixed(1)} ` +
       `L${coords[0][0].toFixed(1)},${yZero.toFixed(1)} Z`;
 
+    const lastPt = coords[coords.length - 1];
     const lastVal = vals[vals.length - 1];
     const strokeCol = lastVal >= 0 ? "#10b981" : "#ef4444";
     const fillCol = lastVal >= 0 ? "rgba(16,185,129,0.16)" : "rgba(239,68,68,0.16)";
@@ -148,13 +173,13 @@
     const yTicks = [0, 0.25, 0.5, 0.75, 1].map((t) => minV + t * span);
     const xIndices = points.length <= 6
       ? points.map((_, i) => i)
-      : [0, 1, 2, 3, 4, 5].map((k) => Math.round((k / 5) * (points.length - 1)));
+      : [0, 1, 2, 3, 4, 5, 6, 7].map((k) => Math.round((k / 7) * (points.length - 1)));
 
     const gridSvg = yTicks
       .map((yv) => {
         const y = yOf(yv).toFixed(1);
         return `<line x1="${pad.l}" y1="${y}" x2="${W - pad.r}" y2="${y}" stroke="var(--border)" stroke-dasharray="3,3" />
-                <text x="${pad.l - 8}" y="${Number(y) + 4}" text-anchor="end" fill="var(--text-muted)" font-size="10.5">${esc(fmtInr(yv, false).replace(".00", ""))}</text>`;
+                <text x="${pad.l - 8}" y="${Number(y) + 4}" text-anchor="end" fill="var(--text-muted)" font-size="10.5">${esc(fmtInrCompact(yv, false))}</text>`;
       })
       .join("");
 
@@ -166,13 +191,28 @@
       })
       .join("");
 
+    const favCls = favVal >= 0 ? "pos" : "neg";
+    const advCls = advVal < 0 ? "neg" : "pos";
+    const lastLblX = Math.min(W - pad.r - 4, Math.max(pad.l + 30, lastPt[0]));
+    const lastLblY = Math.max(pad.t + 10, lastPt[1] - 10);
+
     hostEl.innerHTML = `
+      <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; margin-bottom:8px; font-size:12.5px;">
+        <span style="color:var(--text-muted);">Session P&amp;L (₹) – 1-minute marks · hover for time / value</span>
+        <span style="font-variant-numeric:tabular-nums;">
+          favourable <strong class="${favCls}">${esc(fmtInrCompact(favVal, false))} @ ${esc(favTime)}</strong>
+          <span style="color:var(--text-muted); margin:0 4px;">·</span>
+          adverse <strong class="${advCls}">${esc(fmtInrCompact(advVal, false))} @ ${esc(advTime)}</strong>
+        </span>
+      </div>
       <div class="chart-host">
         <svg viewBox="0 0 ${W} ${H}" style="width:100%; height:auto; display:block;">
           ${gridSvg}
-          <line x1="${pad.l}" y1="${yZero.toFixed(1)}" x2="${W - pad.r}" y2="${yZero.toFixed(1)}" stroke="var(--border-strong)" stroke-width="1.2" />
+          <line x1="${pad.l}" y1="${yZero.toFixed(1)}" x2="${W - pad.r}" y2="${yZero.toFixed(1)}" stroke="var(--border-strong)" stroke-width="1.2" stroke-dasharray="4,3" />
           <path d="${areaD}" fill="${fillCol}" />
           <path d="${lineD}" fill="none" stroke="${strokeCol}" stroke-width="2.2" />
+          <circle cx="${lastPt[0].toFixed(1)}" cy="${lastPt[1].toFixed(1)}" r="4" fill="${strokeCol}" />
+          <text x="${lastLblX.toFixed(1)}" y="${lastLblY.toFixed(1)}" text-anchor="end" fill="${strokeCol}" font-size="11" font-weight="700">${esc(fmtInrCompact(lastVal, false))}</text>
           ${xTicksSvg}
           <line class="hover-line" x1="0" y1="${pad.t}" x2="0" y2="${H - pad.b}" stroke="var(--primary)" stroke-dasharray="3,3" style="display:none;" />
           <circle class="hover-dot" cx="0" cy="0" r="4.5" fill="${strokeCol}" stroke="#fff" stroke-width="1.5" style="display:none;" />
@@ -580,6 +620,7 @@
     setVal("setSensexHedgeVal", s.sensex_hedge_value ?? 200);
     setVal("setSensexLockStep", s.sensex_lock_step ?? 3000);
     setVal("setSensexLockAmt", s.sensex_lock_amount ?? 1500);
+    setVal("setHedgeExitGap", s.square_off_hedge_delay_sec ?? 5.0);
     setVal("setSimFallback", s.simulated_market_fallback ?? false);
     setVal("setOverrideIndex", s.override_active_index || "AUTO");
 
@@ -1604,7 +1645,7 @@
       "setBuyLimitBufPct", "setBuyLimitMinPts", "setSlOrderType", "setSlLimitBufPct",
       "setNiftyLots", "setSensexLots", "setNiftyHedgeMode", "setNiftyHedgeVal",
       "setSensexHedgeMode", "setSensexHedgeVal", "setSensexLockStep", "setSensexLockAmt",
-      "setSimFallback", "setOverrideIndex",
+      "setHedgeExitGap", "setSimFallback", "setOverrideIndex",
     ];
     let saveTimer = null;
     const pushSettings = () => {
@@ -1628,6 +1669,7 @@
             sensex_hedge_value: Number($("setSensexHedgeVal").value),
             sensex_lock_step: Number($("setSensexLockStep").value),
             sensex_lock_amount: Number($("setSensexLockAmt").value),
+            square_off_hedge_delay_sec: Number($("setHedgeExitGap").value),
             simulated_market_fallback: $("setSimFallback").checked,
             override_active_index: $("setOverrideIndex").value,
           };
@@ -1712,7 +1754,17 @@
     $("btnStopSide")?.addEventListener("click", () => engineAction("stop", "Strategy engine paused"));
     $("btnTickMain")?.addEventListener("click", () => engineAction("tick", "Cycle ticked"));
     $("btnTickSide")?.addEventListener("click", () => engineAction("tick", "Cycle ticked"));
-    $("btnSquareOff")?.addEventListener("click", () => engineAction("square_off", "All positions squared off"));
+    $("btnSquareOff")?.addEventListener("click", async () => {
+      const btn = $("btnSquareOff");
+      if (btn) btn.disabled = true;
+      const gapSec = Number($("setHedgeExitGap")?.value ?? 5);
+      toast(`Squaring off short legs first, then hedges after ${gapSec}s gap...`, "info");
+      try {
+        await engineAction("square_off", "All positions squared off (shorts -> hedges)");
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
     $("btnResetDay")?.addEventListener("click", () => engineAction("reset", "Day state reset"));
     $("btnRefreshIpFunds")?.addEventListener("click", () => engineAction("refresh_ip_funds", "Refreshed IP & Kotak Funds"));
     $("btnBacktestQuick")?.addEventListener("click", () => runBacktestAction(true));

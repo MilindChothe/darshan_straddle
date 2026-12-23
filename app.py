@@ -252,6 +252,7 @@ def _serialize_settings() -> Dict[str, Any]:
         "sensex_hedge_value": s.sensex_hedge_value,
         "sensex_lock_step": s.sensex_lock_step,
         "sensex_lock_amount": s.sensex_lock_amount,
+        "square_off_hedge_delay_sec": s.square_off_hedge_delay_sec,
         "override_active_index": s.override_active_index,
         "simulated_market_fallback": s.simulated_market_fallback,
     }
@@ -414,6 +415,8 @@ async def api_settings(request: Request) -> JSONResponse:
             s.sensex_lock_step = max(500.0, min(50000.0, float(body["sensex_lock_step"])))
         if "sensex_lock_amount" in body:
             s.sensex_lock_amount = max(100.0, min(25000.0, float(body["sensex_lock_amount"])))
+        if "square_off_hedge_delay_sec" in body:
+            s.square_off_hedge_delay_sec = max(0.0, min(60.0, float(body["square_off_hedge_delay_sec"])))
         if "override_active_index" in body and str(body["override_active_index"]).upper() in ("AUTO", "NIFTY", "SENSEX", "BOTH"):
             s.override_active_index = str(body["override_active_index"]).upper()
         if "simulated_market_fallback" in body:

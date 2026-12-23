@@ -21,7 +21,7 @@ import pandas as pd
 import pyotp
 import requests
 
-from config import CACHE_DIR, IST, IndexStrategyConfig, round_to_tick
+from config import CACHE_DIR, IST, IndexStrategyConfig, compute_marketable_limit_price, round_to_tick
 
 logger = logging.getLogger(__name__)
 
@@ -812,8 +812,9 @@ class KotakNeoBroker:
         limit_price: float,
         product: str = "MIS",
         tag: str = "darshan_straddle",
+        poll_fill: bool = True,
     ) -> OrderResult:
-        """Place a Limit (L) order on Kotak Neo and attempt to read fill price."""
+        """Place a Limit (L) order on Kotak Neo and optionally wait for fill price."""
         if not self.client or not self.is_logged_in:
             return OrderResult(success=False, message="Not logged in to Kotak Neo.")
 
@@ -839,7 +840,7 @@ class KotakNeoBroker:
                     raw=resp,
                 )
 
-            avg_price = self._poll_order_avg_price(order_id)
+            avg_price = self._poll_order_avg_price(order_id) if poll_fill else 0.0
             return OrderResult(
                 success=True,
                 order_id=order_id,
@@ -958,6 +959,101 @@ class KotakNeoBroker:
         except Exception as exc:
             logger.exception("place_sl_order error")
             return OrderResult(success=False, message=f"SL order exception: {exc}")
+
+    def modify_limit_order(
+        self,
+        order_id: str,
+        new_price: float,
+        quantity: int,
+    ) -> Tuple[bool, str]:
+        """Modify a pending Limit (L) order to a more aggressive price."""
+        if not self.client or not self.is_logged_in or not order_id:
+            return False, "Not logged in or empty order ID"
+        px = round_to_tick(new_price, 0.05)
+        try:
+            resp = self.client.modify_order(
+                order_id=str(order_id),
+                price=f"{px:.2f}",
+                order_type="L",
+                quantity=str(quantity),
+                validity="DAY",
+            )
+            err = self._response_has_error(resp)
+            if err:
+                return False, f"Modify rejected ({order_id}): {resp}"
+            return True, f"Modified {order_id} -> {px:.2f}"
+        except Exception as exc:
+            return False, f"Modify failed ({order_id}): {exc}"
+
+    def _inspect_order_in_book(self, order_id: str) -> Tuple[str, float, str]:
+        """Return (normalized_state, avg_price, reason) for an order ID from order_report."""
+        orders = self.get_order_book()
+        for o in orders:
+            oid = str(o.get("nOrdNo") or o.get("order_id") or "")
+            if oid != str(order_id):
+                continue
+            st = str(o.get("ordSt") or o.get("status") or "").strip().lower()
+            reason = str(o.get("rejRsn") or o.get("text") or "").strip()
+            avg_px = 0.0
+            for key in ("avgPrc", "flPrc", "average_price"):
+                try:
+                    val = float(o.get(key) or 0)
+                    if val > 0:
+                        avg_px = val
+                        break
+                except (TypeError, ValueError):
+                    continue
+            if any(w in st for w in ("complete", "traded", "filled")):
+                return "FILLED", avg_px, reason
+            if any(w in st for w in ("reject", "cancel")):
+                return "REJECTED", 0.0, reason or st
+            return "OPEN", avg_px, reason or st
+        return "UNKNOWN", 0.0, ""
+
+    def wait_and_chase_limit_order(
+        self,
+        order_id: str,
+        exchange_segment: str,
+        token: str,
+        transaction_type: str,
+        quantity: int,
+        fallback_ltp: float,
+        max_wait_sec: float = 5.0,
+    ) -> Tuple[bool, float, str, str]:
+        """Poll order fill and chase with modify_order if still open to avoid single-leg fills."""
+        deadline = pytime.monotonic() + max(0.8, float(max_wait_sec))
+        chase_steps = [6.0, 12.0]
+        chase_idx = 0
+        start_ts = pytime.monotonic()
+
+        while pytime.monotonic() < deadline:
+            pytime.sleep(0.4)
+            st, avg_px, reason = self._inspect_order_in_book(order_id)
+            if st == "FILLED":
+                return True, avg_px, "FILLED", ""
+            if st == "REJECTED":
+                return False, 0.0, "REJECTED", reason or "Order rejected"
+
+            elapsed = pytime.monotonic() - start_ts
+            if st == "OPEN" and chase_idx < len(chase_steps) and elapsed >= (1.1 + chase_idx * 1.5):
+                buf_pct = chase_steps[chase_idx]
+                chase_idx += 1
+                live_ltps = self.fetch_option_ltps(exchange_segment, [token]) if token else {}
+                ref_ltp = live_ltps.get(token, 0.0) or fallback_ltp
+                new_px = compute_marketable_limit_price(
+                    ref_ltp,
+                    transaction_type,
+                    buffer_pct=buf_pct,
+                    min_buffer_pts=1.0,
+                )
+                self.modify_limit_order(order_id, new_px, quantity)
+
+        st, avg_px, reason = self._inspect_order_in_book(order_id)
+        if st == "FILLED":
+            return True, avg_px, "FILLED", ""
+        if st == "REJECTED":
+            return False, 0.0, "REJECTED", reason or "Order rejected"
+        return False, 0.0, "OPEN_UNFILLED", reason or "Remained open/unfilled after chase"
 
     def cancel_order(self, order_id: str) -> Tuple[bool, str]:
         """Cancel a pending order by order ID."""
@@ -1142,21 +1238,14 @@ class KotakNeoBroker:
             }
 
     def _poll_order_avg_price(self, order_id: str) -> float:
-        """Briefly check order_report for traded average fill price."""
+        """Briefly check order_report for traded average fill price of completed orders."""
         for _ in range(3):
             pytime.sleep(0.4)
-            orders = self.get_order_book()
-            for o in orders:
-                oid = str(o.get("nOrdNo") or o.get("order_id") or "")
-                if oid == str(order_id):
-                    for key in ("avgPrc", "flPrc", "prc", "average_price"):
-                        val = o.get(key)
-                        try:
-                            parsed = float(val)
-                            if parsed > 0:
-                                return parsed
-                        except (TypeError, ValueError):
-                            continue
+            st, avg_px, _ = self._inspect_order_in_book(order_id)
+            if st == "FILLED" and avg_px > 0:
+                return avg_px
+            if st == "REJECTED":
+                return 0.0
         return 0.0
 
     @staticmethod

@@ -138,6 +138,7 @@ class RuntimeSettings:
     sensex_hedge_value: float = SENSEX_CONFIG.hedge_value_default
     sensex_lock_step: float = SENSEX_CONFIG.lock_step_inr
     sensex_lock_amount: float = SENSEX_CONFIG.lock_amount_inr
+    square_off_hedge_delay_sec: float = float(os.getenv("SQUARE_OFF_HEDGE_DELAY_SEC", "5.0"))
     strategy_indices: str = os.getenv("ACTIVE_STRATEGY", "AUTO").upper()  # AUTO | NIFTY | SENSEX | BOTH
     override_active_index: str = "AUTO"  # AUTO | NIFTY | SENSEX | BOTH (Paper Weekend Helper)
     simulated_market_fallback: bool = True
@@ -164,9 +165,10 @@ def compute_marketable_limit_price(
     buffer_pct: float = 2.0,
     min_buffer_pts: float = 0.5,
 ) -> float:
-    """Compute marketable Limit price: Buy = LTP*(1+pct)+pts, Sell = max(LTP-pts, 0.5 or 0.05)."""
+    """Compute marketable Limit price: Buy = LTP*(1+pct)+pts, Sell = max(LTP*(1-pct)-pts, 0.5 or 0.05)."""
     base = max(0.05, float(ref_ltp))
     if transaction_type.upper() == "B":
         return round_to_tick(base * (1.0 + max(0.0, buffer_pct) / 100.0) + max(0.0, min_buffer_pts), 0.05)
     floor_px = 0.5 if base > 0.5 else 0.05
-    return round_to_tick(max(round(base - max(0.0, min_buffer_pts), 1), floor_px), 0.05)
+    buf_px = base * (1.0 - max(0.0, buffer_pct) / 100.0) - max(0.0, min_buffer_pts)
+    return round_to_tick(max(buf_px, floor_px), 0.05)

@@ -158,6 +158,7 @@ class StraddleEngine:
         self.last_error: str = ""
         self._blocked_slots: set[str] = set()
         self._halted_by_auth: bool = False
+        self._squaring_off: bool = False
         self._oc_cache: Dict[str, tuple[float, Dict[str, Any]]] = {}
 
     # ------------------------------------------------------------------
@@ -356,6 +357,8 @@ class StraddleEngine:
     def tick(self, execute_strategy: bool = True, now_override: Optional[datetime] = None) -> None:
         """Single tick: refresh quotes, sync open leg LTPs & SLs, evaluate schedule & lock/trail."""
         with self._lock:
+            if self._squaring_off:
+                return
             now = now_override or datetime.now(IST)
             if now.strftime("%Y-%m-%d") != self.state.trading_date:
                 self.state = StrategyState(trading_date=now.strftime("%Y-%m-%d"))
@@ -852,26 +855,80 @@ class StraddleEngine:
             f"Entering {cfg.name} Straddle Window #{window.index} ({window.label}) | Spot {spot:.2f} | ATM {atm}"
         )
 
-        entered_any = False
+        # 1. Resolve both CE & PE contracts and fresh LTPs before placing any order
+        resolved: List[tuple[str, OptionContract, float, int]] = []
         for opt_type in ("CE", "PE"):
             contract, ltp = self._resolve_atm_contract_and_ltp(cfg, spot, atm, opt_type)
             if not contract or ltp <= 0:
-                self._log(f"Could not resolve {cfg.name} ATM {atm} {opt_type}.")
-                continue
+                self._log(f"Straddle skipped: could not resolve {cfg.name} ATM {atm} {opt_type}.")
+                return
+            resolved.append((opt_type, contract, ltp, lots * contract.lot_size))
 
-            qty = lots * contract.lot_size
+        # 2. Submit both CE and PE entry orders back-to-back (no wait gap in LIVE mode)
+        is_live = self.settings.trade_mode == "LIVE"
+        submitted: List[tuple[str, OptionContract, float, int, OrderResult]] = []
+        for opt_type, contract, ltp, qty in resolved:
             res = self._place_entry_limit(
-                contract, "S", qty, ltp, tag=f"{cfg.name.lower()}_w{window.index}"
+                contract,
+                "S",
+                qty,
+                ltp,
+                tag=f"{cfg.name.lower()}_w{window.index}",
+                poll_fill=not is_live,
             )
             if not res.success:
                 self._log(f"Short entry failed for {contract.trading_symbol}: {res.message}")
-                if self._handle_order_rejection(w_key, res.message):
-                    return
-                continue
+                # If first leg was already placed live, clean it up so no naked single leg remains
+                for prev_opt, prev_c, prev_ltp, prev_qty, prev_res in submitted:
+                    self._abort_single_leg_entry(prev_c, prev_qty, prev_ltp, prev_res.order_id, f"{opt_type} failed")
+                self._handle_order_rejection(w_key, res.message)
+                return
+            submitted.append((opt_type, contract, ltp, qty, res))
 
-            fill_px = res.avg_price if res.avg_price > 0 else ltp
+        # 3. In LIVE mode, verify & chase both orders so neither sits unfilled in open orders
+        final_legs: List[tuple[str, OptionContract, float, int, OrderResult, float]] = []
+        if is_live:
+            fill_outcomes: List[tuple[str, OptionContract, float, int, OrderResult, bool, float, str, str]] = []
+            for opt_type, contract, ltp, qty, res in submitted:
+                ok_fill, avg_px, fill_state, fill_reason = self.kotak.wait_and_chase_limit_order(
+                    order_id=res.order_id,
+                    exchange_segment=contract.exchange_segment,
+                    token=contract.token,
+                    transaction_type="S",
+                    quantity=qty,
+                    fallback_ltp=ltp,
+                    max_wait_sec=5.0,
+                )
+                fill_outcomes.append((opt_type, contract, ltp, qty, res, ok_fill, avg_px, fill_state, fill_reason))
+
+            if not all(x[5] for x in fill_outcomes):
+                for opt_type, contract, ltp, qty, res, ok_fill, avg_px, fill_state, fill_reason in fill_outcomes:
+                    if not ok_fill:
+                        if fill_state == "OPEN_UNFILLED":
+                            self.kotak.cancel_order(res.order_id)
+                        self._log(
+                            f"[STRADDLE ABORT] {contract.trading_symbol} entry unfilled/rejected "
+                            f"({fill_state}: {fill_reason})."
+                        )
+                    else:
+                        self._abort_single_leg_entry(
+                            contract, qty, avg_px if avg_px > 0 else ltp, res.order_id, "pair leg unfilled", already_filled=True
+                        )
+                self._blocked_slots.add(w_key)
+                return
+
+            for opt_type, contract, ltp, qty, res, _, avg_px, _, _ in fill_outcomes:
+                fill_px = avg_px if avg_px > 0 else ltp
+                final_legs.append((opt_type, contract, ltp, qty, res, fill_px))
+        else:
+            for opt_type, contract, ltp, qty, res in submitted:
+                fill_px = res.avg_price if res.avg_price > 0 else ltp
+                final_legs.append((opt_type, contract, ltp, qty, res, fill_px))
+
+        # 4. Both legs filled: place resting broker SLs and record positions
+        entered_any = False
+        for opt_type, contract, _, qty, res, fill_px in final_legs:
             sl_trigger = round_to_tick(fill_px * (1.0 + cfg.straddle_sl_pct), 0.05)
-
             sl_res = self._place_sl(
                 contract,
                 "B",
@@ -914,6 +971,53 @@ class StraddleEngine:
         if entered_any:
             self.state.entered_windows.append(w_key)
 
+    def _abort_single_leg_entry(
+        self,
+        contract: OptionContract,
+        qty: int,
+        ref_ltp: float,
+        order_id: str,
+        reason: str,
+        already_filled: bool = False,
+    ) -> None:
+        """Cancel or square off a lone filled leg so a straddle never runs single-legged."""
+        if self.settings.trade_mode != "LIVE":
+            return
+        if not already_filled and order_id:
+            st, avg_px, _ = self.kotak._inspect_order_in_book(order_id)
+            if st == "OPEN":
+                self.kotak.cancel_order(order_id)
+                st2, avg_px2, _ = self.kotak._inspect_order_in_book(order_id)
+                if st2 != "FILLED":
+                    self._log(f"[STRADDLE ABORT] Cancelled unpaired open leg {contract.trading_symbol} ({reason}).")
+                    return
+                ref_ltp = avg_px2 or ref_ltp
+            elif st != "FILLED":
+                return
+            else:
+                ref_ltp = avg_px or ref_ltp
+
+        live_ltp = self.kotak.fetch_option_ltps(contract.exchange_segment, [contract.token]).get(contract.token, 0.0)
+        cover_ref = live_ltp or ref_ltp
+        if self.settings.exit_order_type == "MKT":
+            cov = self._place_market(contract, "B", qty, cover_ref, tag="abort_unpaired")
+        else:
+            cov = self.kotak.place_limit_order(
+                exchange_segment=contract.exchange_segment,
+                trading_symbol=contract.trading_symbol,
+                transaction_type="B",
+                quantity=qty,
+                limit_price=compute_marketable_limit_price(
+                    cover_ref, "B", buffer_pct=6.0, min_buffer_pts=1.0
+                ),
+                product=self.settings.product_type,
+                tag="abort_unpaired",
+            )
+        self._log(
+            f"[STRADDLE ABORT] Squared off unpaired leg {contract.trading_symbol} x{qty} "
+            f"({reason}) -> {'OK ' + cov.order_id if cov.success else cov.message}"
+        )
+
     def _handle_order_rejection(self, slot_key: str, err_msg: str) -> bool:
         """Stop infinite retries on rejected orders; halt engine immediately on 100008 unauthorized."""
         self._blocked_slots.add(slot_key)
@@ -943,22 +1047,81 @@ class StraddleEngine:
 
     def _square_off_index(self, cfg: IndexStrategyConfig, now: datetime, reason: str) -> None:
         self._log(f"Squaring off ALL open {cfg.name} positions ({reason})...")
-        for leg in self.state.legs:
-            if leg.index_name == cfg.name and leg.status == "OPEN":
+        open_legs = [
+            leg for leg in self.state.legs if leg.index_name == cfg.name and leg.status == "OPEN"
+        ]
+        short_legs = [leg for leg in open_legs if leg.side == "SELL"]
+        hedge_legs = [leg for leg in open_legs if leg.side != "SELL"]
+        for leg in short_legs:
+            self._close_leg(leg, now, reason=reason)
+        gap = max(0.0, float(self.settings.square_off_hedge_delay_sec))
+        if short_legs and hedge_legs and gap > 0:
+            self._log(
+                f"Exited {len(short_legs)} {cfg.name} short leg(s). Waiting {gap:.1f}s before exiting "
+                f"{len(hedge_legs)} hedge leg(s) for margin release..."
+            )
+            self._save_state()
+            pytime.sleep(gap)
+            now = datetime.now(IST)
+        for leg in hedge_legs:
+            if leg.status == "OPEN":
                 self._close_leg(leg, now, reason=reason)
 
     def square_off_all(self, reason: str = "MANUAL_EXIT") -> None:
-        """Manually cancel pending SL orders and square off all open legs."""
-        with self._lock:
-            now = datetime.now(IST)
-            open_legs = [leg for leg in self.state.legs if leg.status == "OPEN"]
-            if not open_legs:
-                self._log("Square off requested, no open legs found.")
-                self._save_state()
-                return
-            for leg in open_legs:
-                self._close_leg(leg, now, reason=reason)
-            self._save_state()
+        """Manually exit short legs first, wait configured gap, then exit hedge legs."""
+        gap = max(0.0, float(self.settings.square_off_hedge_delay_sec))
+        need_delay = False
+        hedge_count = 0
+
+        try:
+            with self._lock:
+                self._squaring_off = True
+                now = datetime.now(IST)
+                open_legs = [leg for leg in self.state.legs if leg.status == "OPEN"]
+                if not open_legs:
+                    self._log("Square off requested, no open legs found.")
+                    self._save_state()
+                    return
+
+                short_legs = [leg for leg in open_legs if leg.side == "SELL"]
+                hedge_legs = [leg for leg in open_legs if leg.side != "SELL"]
+
+                for leg in short_legs:
+                    self._close_leg(leg, now, reason=reason)
+
+                if not hedge_legs:
+                    self._save_state()
+                    return
+
+                hedge_count = len(hedge_legs)
+                if short_legs and gap > 0:
+                    need_delay = True
+                    self._log(
+                        f"Exited {len(short_legs)} short leg(s). Waiting {gap:.1f}s before exiting "
+                        f"{hedge_count} hedge leg(s) for margin release..."
+                    )
+                    self._save_state()
+                else:
+                    for leg in hedge_legs:
+                        if leg.status == "OPEN":
+                            self._close_leg(leg, now, reason=reason)
+                    self._save_state()
+                    return
+
+            if need_delay:
+                pytime.sleep(gap)
+                with self._lock:
+                    now2 = datetime.now(IST)
+                    rem_hedges = [
+                        leg for leg in self.state.legs
+                        if leg.status == "OPEN" and leg.side != "SELL"
+                    ]
+                    for leg in rem_hedges:
+                        self._close_leg(leg, now2, reason=reason)
+                    self._save_state()
+        finally:
+            with self._lock:
+                self._squaring_off = False
 
     def _close_leg(self, leg: PositionLeg, now: datetime, reason: str) -> None:
         # 1. In LIVE mode, check if resting broker SL already filled before covering (avoid double-buying)
@@ -1017,6 +1180,12 @@ class StraddleEngine:
             res = self._place_entry_limit(
                 contract, exit_side, leg.quantity, exit_ltp, tag=f"exit_{reason.lower()}"
             )
+        if self.settings.trade_mode == "LIVE" and not res.success:
+            self._log(
+                f"[LIVE EXIT FAILED] {leg.trading_symbol} ({reason}, {self.settings.exit_order_type}): "
+                f"{res.error or 'Order rejected or no order ID returned'}"
+            )
+            return
         fill_px = res.avg_price if (res.success and res.avg_price > 0) else exit_ltp
         leg.status = "EXITED"
         leg.exit_time = now.strftime("%H:%M:%S")
@@ -1065,7 +1234,13 @@ class StraddleEngine:
             self.state.locked_out["SENSEX"] = True
 
     def _place_entry_limit(
-        self, contract: OptionContract, side: str, qty: int, ref_ltp: float, tag: str
+        self,
+        contract: OptionContract,
+        side: str,
+        qty: int,
+        ref_ltp: float,
+        tag: str,
+        poll_fill: bool = True,
     ) -> OrderResult:
         """Place a marketable Limit (L) order for entries."""
         limit_px = compute_marketable_limit_price(
@@ -1083,6 +1258,7 @@ class StraddleEngine:
                 limit_price=limit_px,
                 product=self.settings.product_type,
                 tag=tag,
+                poll_fill=poll_fill,
             )
         return self.paper_broker.place_limit_order(
             exchange_segment=contract.exchange_segment,
