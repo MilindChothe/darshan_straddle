@@ -128,6 +128,7 @@ class KotakNeoBroker:
         self.last_login_time: Optional[datetime] = None
         self.last_error: str = ""
         self._api_lock = threading.RLock()
+        self._md_lock = threading.RLock()
         self._md_client: Any = None
         self._hist_cache: Dict[str, List[Dict[str, Any]]] = {}
         self._last_hist_ts: float = 0.0
@@ -215,7 +216,7 @@ class KotakNeoBroker:
                     init_kwargs["transport"] = httpx.HTTPTransport(local_address="0.0.0.0")
 
             self.client = NeoAPI(**init_kwargs)
-            self._install_safe_rest_wrapper()
+            self._install_safe_rest_wrapper(self.client, lock=self._api_lock)
 
             totp_sig = inspect.signature(self.client.totp_login)
             totp_kwargs: Dict[str, Any] = {"ucc": ucc, "totp": totp_code}
@@ -257,7 +258,9 @@ class KotakNeoBroker:
             logger.exception("Kotak Neo login failed")
             return False, f"Kotak Neo login error: {exc}"
 
-    def _install_safe_rest_wrapper(self, target_client: Any = None) -> None:
+    def _install_safe_rest_wrapper(
+        self, target_client: Any = None, lock: Optional[threading.RLock] = None
+    ) -> None:
         """Serialize concurrent NeoAPI REST calls and reset stale sockets on transient GET WinError 10035."""
         cli = target_client or self.client
         api_client = getattr(cli, "api_client", None)
@@ -266,7 +269,7 @@ class KotakNeoBroker:
         if rest_client is None or orig_request is None or getattr(rest_client, "_ds_wrapped", False):
             return
 
-        api_lock = self._api_lock
+        api_lock = lock or self._api_lock
 
         def _reset_session() -> None:
             old_sess = getattr(rest_client, "session", None)
@@ -326,7 +329,7 @@ class KotakNeoBroker:
                 except Exception:
                     kw["transport"] = httpx.HTTPTransport(local_address="0.0.0.0")
             self._md_client = NeoAPI(**kw)
-            self._install_safe_rest_wrapper(self._md_client)
+            self._install_safe_rest_wrapper(self._md_client, lock=self._md_lock)
             return self._md_client
         except Exception as exc:
             logger.debug("Market-data NeoAPI init failed: %s", exc)

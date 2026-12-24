@@ -17,6 +17,7 @@
     pollTimer: null,
     syncingSettings: false,
     envLoaded: false,
+    snapshotBusy: false,
   };
 
   // ---------- Helpers ----------
@@ -69,10 +70,24 @@
   }
 
   async function api(url, opts = {}) {
-    const res = await fetch(url, {
-      headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
-      ...opts,
-    });
+    const timeoutMs = Number(opts.timeoutMs || 25000);
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    let res;
+    try {
+      res = await fetch(url, {
+        headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
+        signal: ctrl.signal,
+        ...opts,
+      });
+    } catch (err) {
+      if (err && err.name === "AbortError") {
+        throw new Error(`Request timed out (${Math.round(timeoutMs / 1000)}s): ${url}`);
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
     const text = await res.text();
     let data = {};
     try {
@@ -536,6 +551,31 @@
     `;
   }
 
+  function applyEnvInfo(env, forceOverwrite = false) {
+    if (!env) return;
+    $("envHintText").textContent =
+      env.has_consumer_key && env.has_mpin
+        ? `.env credentials loaded (${env.ucc || "UCC"} • ${env.environment || "prod"}).`
+        : env.has_consumer_key
+        ? `.env partially loaded (${env.ucc || "UCC"} • set MPIN in .env or below).`
+        : `Enter Kotak Neo credentials below (or configure .env).`;
+    if (forceOverwrite || !state.envLoaded) {
+      if (forceOverwrite || env.consumer_key) $("loginConsumerKey").value = env.consumer_key || "";
+      if (forceOverwrite || env.mobile_number) $("loginMobile").value = env.mobile_number || "";
+      if (forceOverwrite || env.ucc) $("loginUcc").value = env.ucc || "";
+      if (forceOverwrite || env.mpin) $("loginMpin").value = env.mpin || "";
+      if (forceOverwrite || env.totp_secret) $("loginTotpSecret").value = env.totp_secret || "";
+      if (env.environment) $("loginEnv").value = env.environment;
+      state.envLoaded = true;
+    }
+  }
+
+  async function loadEnvCredentials(forceOverwrite = false) {
+    const res = await api("/api/env-credentials");
+    applyEnvInfo(res.env_info || {}, forceOverwrite);
+    return res.env_info || {};
+  }
+
   // ---------- Render Sidebar & Header ----------
   function syncHeaderAndSidebar(snap) {
     if (!snap) return;
@@ -579,22 +619,7 @@
       badge.textContent = "Offline";
       $("kotakConnectedBox").style.display = "none";
     }
-    const env = snap.env_info || {};
-    $("envHintText").textContent =
-      env.has_consumer_key && env.has_mpin
-        ? `.env credentials loaded (${env.ucc || "UCC"} • ${env.environment || "prod"}).`
-        : env.has_consumer_key
-        ? `.env partially loaded (${env.ucc || "UCC"} • set MPIN in .env or below).`
-        : `Enter Kotak Neo credentials below (or configure .env).`;
-    if (!state.envLoaded && snap.env_info) {
-      if (env.consumer_key) $("loginConsumerKey").value = env.consumer_key;
-      if (env.mobile_number) $("loginMobile").value = env.mobile_number;
-      if (env.ucc) $("loginUcc").value = env.ucc;
-      if (env.mpin) $("loginMpin").value = env.mpin;
-      if (env.totp_secret) $("loginTotpSecret").value = env.totp_secret;
-      if (env.environment) $("loginEnv").value = env.environment;
-      state.envLoaded = true;
-    }
+    applyEnvInfo(snap.env_info, false);
 
     // Sync settings inputs (skip active focused field!)
     const s = snap.settings || {};
@@ -1596,8 +1621,10 @@
   }
 
   async function fetchSnapshot(refreshMarket = false) {
+    if (state.snapshotBusy && !refreshMarket) return;
+    state.snapshotBusy = true;
     try {
-      const snap = await api(`/api/snapshot?refresh=${refreshMarket ? 1 : 0}`);
+      const snap = await api(`/api/snapshot?refresh=${refreshMarket ? 1 : 0}`, { timeoutMs: 35000 });
       state.snapshot = snap;
       syncHeaderAndSidebar(snap);
       // Avoid tearing down DOM on Expiry tabs if user is actively editing a basket input!
@@ -1614,6 +1641,8 @@
       }
     } catch (err) {
       console.error("Snapshot error:", err);
+    } finally {
+      state.snapshotBusy = false;
     }
   }
 
@@ -1686,9 +1715,12 @@
 
     // Kotak Login / Logout
     $("btnLogin")?.addEventListener("click", async () => {
+      const btn = $("btnLogin");
+      if (btn) btn.disabled = true;
       $("loginFeedback").textContent = "Connecting to Kotak Neo...";
       try {
         const res = await api("/api/login", {
+          timeoutMs: 25000,
           method: "POST",
           body: JSON.stringify({
             consumer_key: $("loginConsumerKey").value,
@@ -1700,14 +1732,28 @@
             environment: $("loginEnv").value,
           }),
         });
-        state.snapshot = res.snapshot;
         $("loginFeedback").textContent = res.message || (res.ok ? "Connected!" : "Failed");
-        syncHeaderAndSidebar(res.snapshot);
-        renderActiveTab();
+        if (res.ok) {
+          const badge = $("kotakStatusBadge");
+          if (badge) {
+            badge.className = "badge badge-run";
+            badge.textContent = "Connected";
+          }
+          if ($("kotakConnectedBox")) $("kotakConnectedBox").style.display = "flex";
+          if ($("kotakConnectedText")) {
+            $("kotakConnectedText").textContent = `UCC: ${res.kotak_ucc || "—"} | Login: ${res.last_login_time || "—"}`;
+          }
+          fetchSnapshot(true).catch(() => {});
+        } else if (res.snapshot) {
+          state.snapshot = res.snapshot;
+          syncHeaderAndSidebar(res.snapshot);
+        }
         toast(res.ok ? "Kotak Neo connected" : (res.message || "Login failed"), res.ok ? "ok" : "err");
       } catch (err) {
         $("loginFeedback").textContent = err.message;
-        toast(err.message, "err");
+        toast(`Kotak login error: ${err.message}`, "err");
+      } finally {
+        if (btn) btn.disabled = false;
       }
     });
 
@@ -1720,19 +1766,15 @@
     });
 
     $("btnReloadEnv")?.addEventListener("click", async () => {
-      state.envLoaded = false;
-      const snap = await api("/api/snapshot?refresh=0");
-      state.snapshot = snap;
-      const env = snap.env_info || {};
-      $("loginConsumerKey").value = env.consumer_key || "";
-      $("loginMobile").value = env.mobile_number || "";
-      $("loginUcc").value = env.ucc || "";
-      $("loginMpin").value = env.mpin || "";
-      $("loginTotpSecret").value = env.totp_secret || "";
-      if (env.environment) $("loginEnv").value = env.environment;
-      state.envLoaded = true;
-      syncHeaderAndSidebar(snap);
-      toast("Reloaded Kotak credentials from .env", "ok");
+      try {
+        const env = await loadEnvCredentials(true);
+        const loadedCount = ["consumer_key", "mobile_number", "ucc", "mpin", "totp_secret"].filter(
+          (k) => Boolean(env[k])
+        ).length;
+        toast(`Loaded ${loadedCount}/5 Kotak fields from .env`, "ok");
+      } catch (err) {
+        toast(`Load .env failed: ${err.message}`, "err");
+      }
     });
 
     // Engine actions
@@ -1772,9 +1814,10 @@
     $("autoRefreshToggle")?.addEventListener("change", startAutoPoll);
   }
 
-  // Boot: fast state/env load first, then live quote refresh + polling
+  // Boot: load .env credentials immediately (lock-free), then snapshot + live poll
   initListeners();
   switchTab(state.activeTab);
+  loadEnvCredentials(false).catch(() => {});
   fetchSnapshot(false).finally(() => {
     fetchSnapshot(true).finally(() => startAutoPoll());
   });

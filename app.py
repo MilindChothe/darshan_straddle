@@ -334,6 +334,27 @@ async def api_snapshot(request: Request) -> JSONResponse:
     return JSONResponse(data)
 
 
+async def api_env_credentials(_: Request) -> JSONResponse:
+    """Fast, lock-free endpoint to read Kotak credentials directly from .env."""
+    creds = await run_in_threadpool(_read_env_credentials)
+    return JSONResponse(
+        {
+            "ok": True,
+            "env_info": {
+                "consumer_key": creds["consumer_key"],
+                "mobile_number": creds["mobile_number"],
+                "ucc": creds["ucc"],
+                "mpin": creds["mpin"],
+                "totp_secret": creds["totp_secret"],
+                "environment": creds["environment"],
+                "has_consumer_key": bool(creds["consumer_key"]),
+                "has_mpin": bool(creds["mpin"]),
+                "has_totp_secret": bool(creds["totp_secret"]),
+            },
+        }
+    )
+
+
 async def api_login(request: Request) -> JSONResponse:
     body = await request.json()
     creds = _read_env_credentials()
@@ -345,7 +366,7 @@ async def api_login(request: Request) -> JSONResponse:
     totp_secret = str(body.get("totp_secret") or "").strip() or creds["totp_secret"]
     env = str(body.get("environment") or creds["environment"] or "prod").strip()
 
-    def _do_login() -> Tuple[bool, str, Dict[str, Any]]:
+    def _do_login() -> Dict[str, Any]:
         ok, msg = engine.kotak.login(
             consumer_key=ck,
             mobile_number=mob,
@@ -355,12 +376,20 @@ async def api_login(request: Request) -> JSONResponse:
             totp_secret=totp_secret,
             environment=env,
         )
-        if ok:
-            engine.refresh_market_quotes()
-        return ok, msg, _full_state_payload(False)
+        return {
+            "ok": ok,
+            "message": msg,
+            "kotak_logged_in": engine.kotak.is_logged_in,
+            "kotak_ucc": engine.kotak.ucc,
+            "last_login_time": (
+                engine.kotak.last_login_time.strftime("%H:%M:%S IST")
+                if engine.kotak.last_login_time
+                else ""
+            ),
+        }
 
-    ok, msg, snap = await run_in_threadpool(_do_login)
-    return JSONResponse({"ok": ok, "message": msg, "snapshot": snap})
+    result = await run_in_threadpool(_do_login)
+    return JSONResponse(result)
 
 
 async def api_logout(_: Request) -> JSONResponse:
@@ -682,6 +711,7 @@ async def api_csv_backtest(_: Request) -> Response:
 routes = [
     Route("/", home, methods=["GET"]),
     Route("/api/snapshot", api_snapshot, methods=["GET"]),
+    Route("/api/env-credentials", api_env_credentials, methods=["GET"]),
     Route("/api/login", api_login, methods=["POST"]),
     Route("/api/logout", api_logout, methods=["POST"]),
     Route("/api/settings", api_settings, methods=["POST"]),
