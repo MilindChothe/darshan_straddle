@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Darshan Straddle Dashboard</title>
-  <link rel="stylesheet" href="/static/styles.css?v=9" />
+  <link rel="stylesheet" href="/static/styles.css?v=12" />
 </head>
 <body>
   <div class="app-shell">
@@ -231,6 +231,7 @@
           <button id="btnSquareOff" class="btn btn-danger btn-sm">🛑 Square Off</button>
         </div>
         <button id="btnResetDay" class="btn btn-sm">🧹 Reset Day State</button>
+        <button id="btnClearCache" class="btn btn-sm" title="Delete past cache CSVs and keep today's files (stopped state only)">🗑️ Clear Past Cache</button>
         <label class="checkbox-row">
           <input id="autoRefreshToggle" type="checkbox" checked />
           Auto-Refresh (2s)
@@ -338,6 +339,6 @@
   </div>
 
   <div id="toastHost" class="toast-host"></div>
-  <script src="/static/app.js?v=9"></script>
+  <script src="/static/app.js?v=12"></script>
 </body>
 </html>

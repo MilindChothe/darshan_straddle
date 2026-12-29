@@ -81,6 +81,48 @@ def _extract_ltp_from_item(item: Dict[str, Any]) -> float:
     return 0.0
 
 
+def _extract_bid_ask_from_item(item: Dict[str, Any]) -> Tuple[float, float, float, float]:
+    """Extract best (bid_price, ask_price, bid_qty, ask_qty) from Kotak Neo quote payloads."""
+    if not isinstance(item, dict):
+        return 0.0, 0.0, 0.0, 0.0
+
+    def _f(val: Any) -> float:
+        try:
+            return float(val) if val not in (None, "") else 0.0
+        except (TypeError, ValueError):
+            return 0.0
+
+    bid = 0.0
+    ask = 0.0
+    bid_qty = 0.0
+    ask_qty = 0.0
+
+    depth = item.get("depth")
+    if isinstance(depth, dict):
+        buys = depth.get("buy") or []
+        sells = depth.get("sell") or []
+        if isinstance(buys, list) and buys and isinstance(buys[0], dict):
+            bid = _f(buys[0].get("price") or buys[0].get("p"))
+            bid_qty = _f(buys[0].get("quantity") or buys[0].get("qty") or buys[0].get("q"))
+        if isinstance(sells, list) and sells and isinstance(sells[0], dict):
+            ask = _f(sells[0].get("price") or sells[0].get("p"))
+            ask_qty = _f(sells[0].get("quantity") or sells[0].get("qty") or sells[0].get("q"))
+
+    if bid <= 0:
+        for k in ("bid_price", "best_bid_price", "buy_price", "bp"):
+            v = _f(item.get(k))
+            if v > 0:
+                bid = v
+                break
+    if ask <= 0:
+        for k in ("ask_price", "best_ask_price", "sell_price", "sp"):
+            v = _f(item.get(k))
+            if v > 0:
+                ask = v
+                break
+    return bid, ask, bid_qty, ask_qty
+
+
 def _extract_symbol_from_item(item: Dict[str, Any]) -> str:
     """Extract matching token/symbol identifier from a quote item."""
     if not isinstance(item, dict):
@@ -130,6 +172,7 @@ class KotakNeoBroker:
         self._api_lock = threading.RLock()
         self._md_lock = threading.RLock()
         self._md_client: Any = None
+        self._consumer_key: str = ""
         self._hist_cache: Dict[str, List[Dict[str, Any]]] = {}
         self._last_hist_ts: float = 0.0
         self._scrip_cache: Dict[str, pd.DataFrame] = {}
@@ -246,6 +289,7 @@ class KotakNeoBroker:
 
             self.is_logged_in = True
             self.ucc = ucc
+            self._consumer_key = consumer_key
             self.environment = environment
             self.last_login_time = datetime.now(IST)
             self.last_error = ""
@@ -309,7 +353,7 @@ class KotakNeoBroker:
         if self._md_client is not None:
             return self._md_client
 
-        ck = os.getenv("KOTAK_CONSUMER_KEY", "").strip()
+        ck = self._consumer_key or os.getenv("KOTAK_CONSUMER_KEY", "").strip()
         if not ck:
             return self.client
         try:
@@ -335,6 +379,12 @@ class KotakNeoBroker:
             logger.debug("Market-data NeoAPI init failed: %s", exc)
             return self.client
 
+    def _quotes_client(self) -> Any:
+        """Return authenticated client or consumer-key market-data client (Quotes API works with consumer key)."""
+        if self.client is not None and self.is_logged_in:
+            return self.client
+        return self._ensure_market_data_client()
+
     def logout(self) -> None:
         """Close the active Kotak Neo session."""
         if self.client is not None:
@@ -345,9 +395,10 @@ class KotakNeoBroker:
         self.is_logged_in = False
 
     def fetch_index_ltps(self) -> Dict[str, float]:
-        """Fetch live LTPs for Nifty 50 and SENSEX."""
+        """Fetch live/last-close LTPs for Nifty 50 and SENSEX."""
         result = {"NIFTY": 0.0, "SENSEX": 0.0}
-        if not self.client or not self.is_logged_in:
+        cli = self._quotes_client()
+        if cli is None:
             return result
 
         tokens = [
@@ -355,7 +406,7 @@ class KotakNeoBroker:
             {"instrument_token": "SENSEX", "exchange_segment": "bse_cm"},
         ]
         try:
-            resp = self.client.quotes(instrument_tokens=tokens, quote_type="all")
+            resp = cli.quotes(instrument_tokens=tokens, quote_type="all")
             items = _parse_quote_items(resp)
             for item in items:
                 sym = _extract_symbol_from_item(item).upper()
@@ -374,7 +425,8 @@ class KotakNeoBroker:
     def fetch_option_ltps(self, exchange_segment: str, tokens: List[str]) -> Dict[str, float]:
         """Fetch LTPs for a list of option pSymbol tokens (batched by 50)."""
         ltps: Dict[str, float] = {}
-        if not self.client or not self.is_logged_in or not tokens:
+        cli = self._quotes_client()
+        if cli is None or not tokens:
             return ltps
 
         unique_tokens = list(dict.fromkeys(str(t) for t in tokens if t))
@@ -385,14 +437,15 @@ class KotakNeoBroker:
                 for tok in batch
             ]
             try:
-                resp = self.client.quotes(instrument_tokens=payload, quote_type="ltp")
+                resp = cli.quotes(instrument_tokens=payload, quote_type="ltp")
                 items = _parse_quote_items(resp)
+                same_len = len(items) == len(batch)
                 for idx, item in enumerate(items):
                     ltp = _extract_ltp_from_item(item)
                     sym = _extract_symbol_from_item(item)
                     if sym in batch and ltp > 0:
                         ltps[sym] = ltp
-                    elif idx < len(batch) and ltp > 0 and batch[idx] not in ltps:
+                    elif same_len and idx < len(batch) and ltp > 0 and batch[idx] not in ltps:
                         ltps[batch[idx]] = ltp
             except Exception as exc:
                 logger.warning("Option quote batch error (%s): %s", exchange_segment, exc)
@@ -401,7 +454,8 @@ class KotakNeoBroker:
     def fetch_option_quotes_all(self, exchange_segment: str, tokens: List[str]) -> Dict[str, Dict[str, float]]:
         """Fetch full quotes (ltp, change, per_change, oi, oi_change, volume) batched by 50."""
         quotes: Dict[str, Dict[str, float]] = {}
-        if not self.client or not self.is_logged_in or not tokens:
+        cli = self._quotes_client()
+        if cli is None or not tokens:
             return quotes
 
         unique_tokens = list(dict.fromkeys(str(t) for t in tokens if t))
@@ -412,15 +466,21 @@ class KotakNeoBroker:
                 for tok in batch
             ]
             try:
-                resp = self.client.quotes(instrument_tokens=payload, quote_type="all")
+                resp = cli.quotes(instrument_tokens=payload, quote_type="all")
                 items = _parse_quote_items(resp)
+                same_len = len(items) == len(batch)
                 for idx, item in enumerate(items):
                     sym = _extract_symbol_from_item(item)
-                    key = sym if sym in batch else (batch[idx] if idx < len(batch) else "")
+                    key = sym if sym in batch else (batch[idx] if same_len and idx < len(batch) else "")
                     if not key:
                         continue
+                    bid, ask, bid_qty, ask_qty = _extract_bid_ask_from_item(item)
                     quotes[key] = {
                         "ltp": _extract_ltp_from_item(item),
+                        "bid": bid,
+                        "ask": ask,
+                        "bid_qty": bid_qty,
+                        "ask_qty": ask_qty,
                         "change": self._to_float(item.get("change") or item.get("net_change")),
                         "per_change": self._to_float(item.get("per_change") or item.get("pChange")),
                         "oi": self._to_float(item.get("oi") or item.get("open_interest")),

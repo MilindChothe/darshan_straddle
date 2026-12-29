@@ -21,7 +21,7 @@ from starlette.responses import FileResponse, JSONResponse, Response
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from config import BASE_DIR, INDEX_CONFIGS, IST, TimeWindow
+from config import BASE_DIR, CACHE_DIR, INDEX_CONFIGS, IST, TimeWindow
 from strategy_engine import StraddleEngine
 
 STATIC_DIR = BASE_DIR / "static"
@@ -281,6 +281,30 @@ def _read_env_credentials() -> Dict[str, str]:
     }
 
 
+def _is_today_cache_file(path: Path, today_str: str) -> bool:
+    return today_str in path.name
+
+
+def _get_cache_stats() -> Dict[str, Any]:
+    """Return count and total MB size of past (pre-today) files inside CACHE_DIR."""
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    today_str = datetime.now(IST).strftime("%Y-%m-%d")
+    past_files = [
+        p for p in CACHE_DIR.iterdir()
+        if p.is_file() and not _is_today_cache_file(p, today_str)
+    ]
+    total_bytes = 0
+    for p in past_files:
+        try:
+            total_bytes += p.stat().st_size
+        except OSError:
+            pass
+    return {
+        "files": len(past_files),
+        "size_mb": round(total_bytes / (1024 * 1024), 1),
+    }
+
+
 def _full_state_payload(refresh_quotes: bool = False) -> Dict[str, Any]:
     if refresh_quotes and not engine.running:
         if engine.kotak.is_logged_in:
@@ -300,6 +324,7 @@ def _full_state_payload(refresh_quotes: bool = False) -> Dict[str, Any]:
         else ""
     )
     snap["kotak_env"] = engine.kotak.environment
+    snap["cache_stats"] = _get_cache_stats()
     creds = _read_env_credentials()
     snap["env_info"] = {
         "consumer_key": creds["consumer_key"],
@@ -477,6 +502,46 @@ async def api_engine_action(request: Request) -> JSONResponse:
 
     snap = await run_in_threadpool(_run_action)
     return JSONResponse({"ok": True, "snapshot": snap})
+
+
+async def api_clear_cache(_: Request) -> JSONResponse:
+    """Delete cached scrip CSV files to free disk space (only while engine is stopped)."""
+    if engine.running:
+        return JSONResponse(
+            {"ok": False, "error": "Stop Engine before clearing cache."},
+            status_code=400,
+        )
+
+    def _clear() -> Dict[str, Any]:
+        if engine.running:
+            return {"ok": False, "error": "Stop Engine before clearing cache."}
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        today_str = datetime.now(IST).strftime("%Y-%m-%d")
+        deleted = 0
+        freed_bytes = 0
+        with engine._lock:
+            for p in list(CACHE_DIR.iterdir()):
+                if p.is_file() and not _is_today_cache_file(p, today_str):
+                    try:
+                        sz = p.stat().st_size
+                        p.unlink()
+                        deleted += 1
+                        freed_bytes += sz
+                    except OSError:
+                        pass
+            for k in [k for k in list(engine.kotak._scrip_cache.keys()) if today_str not in k]:
+                engine.kotak._scrip_cache.pop(k, None)
+            for k in [k for k in list(engine.kotak._hist_cache.keys()) if today_str not in k]:
+                engine.kotak._hist_cache.pop(k, None)
+        return {
+            "ok": True,
+            "deleted_files": deleted,
+            "freed_mb": round(freed_bytes / (1024 * 1024), 1),
+            "snapshot": _full_state_payload(False),
+        }
+
+    res = await run_in_threadpool(_clear)
+    return JSONResponse(res, status_code=200 if res.get("ok") else 400)
 
 
 async def api_option_chain(request: Request) -> JSONResponse:
@@ -716,6 +781,7 @@ routes = [
     Route("/api/logout", api_logout, methods=["POST"]),
     Route("/api/settings", api_settings, methods=["POST"]),
     Route("/api/engine", api_engine_action, methods=["POST"]),
+    Route("/api/cache/clear", api_clear_cache, methods=["POST"]),
     Route("/api/option-chain", api_option_chain, methods=["GET"]),
     Route("/api/basket/add", api_basket_add, methods=["POST"]),
     Route("/api/basket/update", api_basket_update, methods=["POST"]),

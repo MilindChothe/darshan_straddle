@@ -596,6 +596,16 @@
     $("btnStopMain").style.display = snap.running ? "inline-flex" : "none";
     $("btnStartSide").disabled = !!snap.running;
     $("btnStopSide").disabled = !snap.running;
+    const btnClr = $("btnClearCache");
+    if (btnClr) {
+      const cs = snap.cache_stats || { files: 0, size_mb: 0 };
+      const szTxt = Number(cs.size_mb || 0).toFixed(1);
+      btnClr.disabled = !!snap.running;
+      btnClr.textContent = `🗑️ Clear Past Cache (${szTxt} MB)`;
+      btnClr.title = snap.running
+        ? "Stop Engine before clearing cache"
+        : `Delete ${cs.files || 0} past CSV file(s) (${szTxt} MB) and keep today's files`;
+    }
 
     // Alert banner
     const banners = [];
@@ -907,6 +917,13 @@
       const ceOiChg = fmtSignedOi(r.ce_oi_chg);
       const peOiChg = fmtSignedOi(r.pe_oi_chg);
 
+      const fmtBA = (bid, ask, bq, aq) => {
+        const b = Number(bid || 0) > 0 ? fmtNum(bid) : "—";
+        const a = Number(ask || 0) > 0 ? fmtNum(ask) : "—";
+        const tip = `Bid: ${b} (Qty ${Math.round(bq || 0)}) | Ask: ${a} (Qty ${Math.round(aq || 0)})`;
+        return `<div class="oc-ba" title="${esc(tip)}"><span class="oc-bid">${b}</span> / <span class="oc-ask">${a}</span></div>`;
+      };
+
       ocRowsHtml.push(`
         <tr class="oc-data-row ${isAtm ? "oc-atm" : ""}">
           <td class="${ceItm}">${esc(fmtOi(r.ce_oi))}${ceOiChg ? `<br/><small class="pos">${esc(ceOiChg)}</small>` : ""}</td>
@@ -918,13 +935,19 @@
                 <button class="bs-btn bs-btn-b" data-oc-add="${indexName}" data-strike="${k}" data-opt="CE" data-side="B" title="Add Buy Call">B</button>
                 <button class="bs-btn bs-btn-s" data-oc-add="${indexName}" data-strike="${k}" data-opt="CE" data-side="S" title="Add Sell Call">S</button>
               </span>
-              <span><strong>${fmtNum(r.ce_ltp)}</strong>${ceChgHtml}</span>
+              <div style="text-align:right;">
+                <div><strong>${fmtNum(r.ce_ltp)}</strong>${ceChgHtml}</div>
+                ${fmtBA(r.ce_bid, r.ce_ask, r.ce_bid_qty, r.ce_ask_qty)}
+              </div>
             </div>
           </td>
           <td class="oc-strike">${k}${isAtm ? ` <small style="color:var(--primary)">ATM</small>` : ""}</td>
           <td class="${peItm}">
             <div class="ltp-cell-inner">
-              <span><strong>${fmtNum(r.pe_ltp)}</strong>${peChgHtml}</span>
+              <div style="text-align:left;">
+                <div><strong>${fmtNum(r.pe_ltp)}</strong>${peChgHtml}</div>
+                ${fmtBA(r.pe_bid, r.pe_ask, r.pe_bid_qty, r.pe_ask_qty)}
+              </div>
               <span class="oc-hover-actions ${peSide ? "has-open" : ""}">
                 <button class="bs-btn bs-btn-b" data-oc-add="${indexName}" data-strike="${k}" data-opt="PE" data-side="B" title="Add Buy Put">B</button>
                 <button class="bs-btn bs-btn-s" data-oc-add="${indexName}" data-strike="${k}" data-opt="PE" data-side="S" title="Add Sell Put">S</button>
@@ -1049,9 +1072,9 @@
                       <tr>
                         <th>Call OI (Chg)</th>
                         <th>Call Δ (IV)</th>
-                        <th>Call LTP</th>
+                        <th>Call LTP<br/><small style="font-weight:500;">Bid / Ask</small></th>
                         <th>Strike</th>
-                        <th>Put LTP</th>
+                        <th>Put LTP<br/><small style="font-weight:500;">Bid / Ask</small></th>
                         <th>Put Δ (IV)</th>
                         <th>Put OI (Chg)</th>
                       </tr>
@@ -1808,6 +1831,22 @@
       }
     });
     $("btnResetDay")?.addEventListener("click", () => engineAction("reset", "Day state reset"));
+    $("btnClearCache")?.addEventListener("click", async () => {
+      const btn = $("btnClearCache");
+      if (btn) btn.disabled = true;
+      try {
+        const res = await api("/api/cache/clear", { method: "POST", body: "{}" });
+        if (res.snapshot) {
+          state.snapshot = res.snapshot;
+          syncHeaderAndSidebar(res.snapshot);
+        }
+        toast(`Cleared ${res.deleted_files || 0} past cache file(s) (${Number(res.freed_mb || 0).toFixed(1)} MB freed, kept today's)`, "ok");
+      } catch (err) {
+        toast(`Clear cache failed: ${err.message}`, "err");
+      } finally {
+        if (btn && state.snapshot) btn.disabled = !!state.snapshot.running;
+      }
+    });
     $("btnRefreshIpFunds")?.addEventListener("click", () => engineAction("refresh_ip_funds", "Refreshed IP & Kotak Funds"));
     $("btnBacktestQuick")?.addEventListener("click", () => runBacktestAction(true));
 

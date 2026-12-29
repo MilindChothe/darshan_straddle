@@ -335,17 +335,16 @@ class StraddleEngine:
         return active[0] if active else None
 
     def refresh_market_quotes(self) -> Dict[str, float]:
-        """Fetch Nifty & Sensex live LTPs from Kotak Neo or simulated fallback."""
+        """Fetch Nifty & Sensex live/last-close LTPs from Kotak Neo or simulated fallback."""
         with self._lock:
-            if self.kotak.is_logged_in:
-                ltps = self.kotak.fetch_index_ltps()
-                if ltps["NIFTY"] > 0 or ltps["SENSEX"] > 0:
-                    if ltps["NIFTY"] > 0:
-                        self.market_ltps["NIFTY"] = ltps["NIFTY"]
-                    if ltps["SENSEX"] > 0:
-                        self.market_ltps["SENSEX"] = ltps["SENSEX"]
-                    self.feed_source = "KOTAK LIVE FEED"
-                    return dict(self.market_ltps)
+            ltps = self.kotak.fetch_index_ltps()
+            if ltps["NIFTY"] > 0 or ltps["SENSEX"] > 0:
+                if ltps["NIFTY"] > 0:
+                    self.market_ltps["NIFTY"] = ltps["NIFTY"]
+                if ltps["SENSEX"] > 0:
+                    self.market_ltps["SENSEX"] = ltps["SENSEX"]
+                self.feed_source = "KOTAK LIVE FEED" if self.kotak.is_logged_in else "KOTAK QUOTES"
+                return dict(self.market_ltps)
 
             if self.settings.trade_mode == "PAPER" and self.settings.simulated_market_fallback:
                 self.market_ltps = self.sim_feed.step()
@@ -587,8 +586,16 @@ class StraddleEngine:
                     tokens_to_fetch.append(c.token)
 
         quote_map: Dict[str, Dict[str, float]] = {}
-        if self.kotak.is_logged_in and tokens_to_fetch:
+        if tokens_to_fetch:
             quote_map = self.kotak.fetch_option_quotes_all(cfg.fo_segment, tokens_to_fetch)
+
+        has_real_quotes = any(q.get("ltp", 0.0) > 0 for q in quote_map.values())
+        use_sim_fallback = (
+            not has_real_quotes
+            and not self.kotak.is_logged_in
+            and self.settings.trade_mode == "PAPER"
+            and self.settings.simulated_market_fallback
+        )
 
         rows: List[Dict[str, Any]] = []
         total_ce_oi = 0.0
@@ -603,10 +610,15 @@ class StraddleEngine:
 
             if ce_c and ce_c.token in quote_map:
                 ce_q = quote_map[ce_c.token]
-            elif not self.kotak.is_logged_in and self.settings.trade_mode == "PAPER" and self.settings.simulated_market_fallback:
+            elif use_sim_fallback:
                 sim_ce = ce_c or self.sim_feed.build_contract(cfg, s, "CE", expiry=exp_date)
+                sim_ltp = self.sim_feed.option_ltp(cfg, spot, s, "CE", sim_ce.token)
                 ce_q = {
-                    "ltp": self.sim_feed.option_ltp(cfg, spot, s, "CE", sim_ce.token),
+                    "ltp": sim_ltp,
+                    "bid": round_to_tick(max(0.05, sim_ltp - 0.10), 0.05),
+                    "ask": round_to_tick(sim_ltp + 0.10, 0.05),
+                    "bid_qty": 0.0,
+                    "ask_qty": 0.0,
                     "change": 0.0,
                     "per_change": 0.0,
                     "oi": 0.0,
@@ -614,14 +626,19 @@ class StraddleEngine:
                     "volume": 0.0,
                 }
             else:
-                ce_q = {"ltp": 0.0, "change": 0.0, "per_change": 0.0, "oi": 0.0, "oi_change": 0.0, "volume": 0.0}
+                ce_q = {"ltp": 0.0, "bid": 0.0, "ask": 0.0, "bid_qty": 0.0, "ask_qty": 0.0, "change": 0.0, "per_change": 0.0, "oi": 0.0, "oi_change": 0.0, "volume": 0.0}
 
             if pe_c and pe_c.token in quote_map:
                 pe_q = quote_map[pe_c.token]
-            elif not self.kotak.is_logged_in and self.settings.trade_mode == "PAPER" and self.settings.simulated_market_fallback:
+            elif use_sim_fallback:
                 sim_pe = pe_c or self.sim_feed.build_contract(cfg, s, "PE", expiry=exp_date)
+                sim_ltp = self.sim_feed.option_ltp(cfg, spot, s, "PE", sim_pe.token)
                 pe_q = {
-                    "ltp": self.sim_feed.option_ltp(cfg, spot, s, "PE", sim_pe.token),
+                    "ltp": sim_ltp,
+                    "bid": round_to_tick(max(0.05, sim_ltp - 0.10), 0.05),
+                    "ask": round_to_tick(sim_ltp + 0.10, 0.05),
+                    "bid_qty": 0.0,
+                    "ask_qty": 0.0,
                     "change": 0.0,
                     "per_change": 0.0,
                     "oi": 0.0,
@@ -629,7 +646,7 @@ class StraddleEngine:
                     "volume": 0.0,
                 }
             else:
-                pe_q = {"ltp": 0.0, "change": 0.0, "per_change": 0.0, "oi": 0.0, "oi_change": 0.0, "volume": 0.0}
+                pe_q = {"ltp": 0.0, "bid": 0.0, "ask": 0.0, "bid_qty": 0.0, "ask_qty": 0.0, "change": 0.0, "per_change": 0.0, "oi": 0.0, "oi_change": 0.0, "volume": 0.0}
 
             total_ce_oi += ce_q["oi"]
             total_pe_oi += pe_q["oi"]
@@ -645,11 +662,19 @@ class StraddleEngine:
                     "ce_symbol": ce_c.trading_symbol if ce_c else "",
                     "pe_symbol": pe_c.trading_symbol if pe_c else "",
                     "ce_ltp": ce_q["ltp"],
+                    "ce_bid": ce_q.get("bid", 0.0),
+                    "ce_ask": ce_q.get("ask", 0.0),
+                    "ce_bid_qty": ce_q.get("bid_qty", 0.0),
+                    "ce_ask_qty": ce_q.get("ask_qty", 0.0),
                     "ce_chg_pct": ce_q["per_change"],
                     "ce_oi": ce_q["oi"],
                     "ce_oi_chg": ce_q["oi_change"],
                     "ce_vol": ce_q["volume"],
                     "pe_ltp": pe_q["ltp"],
+                    "pe_bid": pe_q.get("bid", 0.0),
+                    "pe_ask": pe_q.get("ask", 0.0),
+                    "pe_bid_qty": pe_q.get("bid_qty", 0.0),
+                    "pe_ask_qty": pe_q.get("ask_qty", 0.0),
                     "pe_chg_pct": pe_q["per_change"],
                     "pe_oi": pe_q["oi"],
                     "pe_oi_chg": pe_q["oi_change"],
@@ -1411,10 +1436,11 @@ class StraddleEngine:
             self.sim_feed.nifty_spot if cfg.name == "NIFTY" else self.sim_feed.sensex_spot
         )
         contract = self.kotak.find_contract(cfg, strike, opt, expiry=exp_date)
-        if self.kotak.is_logged_in and contract:
+        if contract:
             q_map = self.kotak.fetch_option_quotes_all(cfg.fo_segment, [contract.token])
             q = q_map.get(contract.token, {})
-            return contract, float(q.get("ltp", 0.0)), float(q.get("per_change", 0.0))
+            if float(q.get("ltp", 0.0)) > 0:
+                return contract, float(q["ltp"]), float(q.get("per_change", 0.0))
 
         if not contract and self.settings.trade_mode == "PAPER":
             contract = self.sim_feed.build_contract(cfg, strike, opt, expiry=exp_date)

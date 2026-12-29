@@ -6,7 +6,7 @@ import math
 import random
 import uuid
 from dataclasses import asdict, dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 from config import IST, IndexStrategyConfig, nearest_atm_strike, round_to_tick
@@ -98,10 +98,15 @@ class SimulatedMarketFeed:
         distance = abs(spot - strike)
         decay_width = 420.0 if cfg.name == "NIFTY" else 1350.0
         time_val = base_atm * math.exp(-distance / decay_width)
-        drift = self._noise_offsets.get(token, 0.0) + self._rng.uniform(-2.2, 2.2)
-        drift = max(-18.0, min(25.0, drift))
-        if token:
-            self._noise_offsets[token] = drift
+        now = datetime.now(IST)
+        market_open = now.weekday() < 5 and time(9, 15) <= now.time() <= time(15, 30)
+        if market_open:
+            drift = self._noise_offsets.get(token, 0.0) + self._rng.uniform(-2.2, 2.2)
+            drift = max(-18.0, min(25.0, drift))
+            if token:
+                self._noise_offsets[token] = drift
+        else:
+            drift = self._noise_offsets.get(token, 0.0)
         return round_to_tick(max(2.0, intrinsic + time_val + drift * scale * 2.0), 0.05)
 
     def find_hedge_contract(
