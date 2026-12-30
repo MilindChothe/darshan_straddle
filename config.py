@@ -69,13 +69,13 @@ NIFTY_CONFIG = IndexStrategyConfig(
     strike_step=50,
     default_lot_size=65,
     active_weekdays=(4, 0, 1),  # Fri, Mon, Tue (4, 0, 1)
-    hedge_entry=time(9, 16),
+    hedge_entry=time(9, 23),
     hedge_exit=time(15, 17),
     hedge_mode_default=os.getenv("NIFTY_HEDGE_MODE", "STRIKE_OFFSET").upper(),
     hedge_value_default=float(os.getenv("NIFTY_HEDGE_VALUE", "20")),
     straddle_sl_pct=0.25,  # 25% of premium
     windows=(
-        TimeWindow(1, time(9, 17), time(10, 16)),
+        TimeWindow(1, time(9, 25), time(10, 16)),
         TimeWindow(2, time(10, 17), time(11, 16)),
         TimeWindow(3, time(11, 17), time(12, 16)),
         TimeWindow(4, time(12, 17), time(13, 16)),
@@ -95,13 +95,13 @@ SENSEX_CONFIG = IndexStrategyConfig(
     strike_step=100,
     default_lot_size=20,
     active_weekdays=(2, 3),  # Wed, Thu (2, 3)
-    hedge_entry=time(9, 16),
+    hedge_entry=time(9, 24),
     hedge_exit=time(15, 17),
     hedge_mode_default=os.getenv("SENSEX_HEDGE_MODE", "PREMIUM").upper(),
     hedge_value_default=float(os.getenv("SENSEX_HEDGE_VALUE", "20")),
     straddle_sl_pct=0.50,  # 50% of premium
     windows=(
-        TimeWindow(1, time(9, 17), time(10, 30)),
+        TimeWindow(1, time(9, 26), time(10, 30)),
         TimeWindow(2, time(10, 35), time(12, 30)),
         TimeWindow(3, time(12, 35), time(13, 30)),
         TimeWindow(4, time(13, 35), time(15, 15)),
