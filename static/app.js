@@ -1801,9 +1801,13 @@
     });
 
     // Engine actions
-    const engineAction = async (action, label) => {
+    const engineAction = async (action, label, timeoutMs = 25000) => {
       try {
-        const res = await api("/api/engine", { method: "POST", body: JSON.stringify({ action }) });
+        const res = await api("/api/engine", {
+          method: "POST",
+          timeoutMs,
+          body: JSON.stringify({ action }),
+        });
         state.snapshot = res.snapshot;
         syncHeaderAndSidebar(res.snapshot);
         renderActiveTab();
@@ -1823,9 +1827,10 @@
       const btn = $("btnSquareOff");
       if (btn) btn.disabled = true;
       const gapSec = Number($("setHedgeExitGap")?.value ?? 5);
+      const waitMs = Math.max(45000, (gapSec + 30) * 1000);
       toast(`Squaring off short legs first, then hedges after ${gapSec}s gap...`, "info");
       try {
-        await engineAction("square_off", "All positions squared off (shorts -> hedges)");
+        await engineAction("square_off", "All positions squared off (shorts -> hedges)", waitMs);
       } finally {
         if (btn) btn.disabled = false;
       }

@@ -1102,6 +1102,8 @@ class StraddleEngine:
             with self._lock:
                 self._squaring_off = True
                 now = datetime.now(IST)
+                if [leg for leg in self.state.legs if leg.status == "OPEN"]:
+                    self._update_open_legs_ltp_and_sls(now)
                 open_legs = [leg for leg in self.state.legs if leg.status == "OPEN"]
                 if not open_legs:
                     self._log("Square off requested, no open legs found.")
@@ -1137,6 +1139,7 @@ class StraddleEngine:
                 pytime.sleep(gap)
                 with self._lock:
                     now2 = datetime.now(IST)
+                    self._update_open_legs_ltp_and_sls(now2)
                     rem_hedges = [
                         leg for leg in self.state.legs
                         if leg.status == "OPEN" and leg.side != "SELL"
@@ -1197,21 +1200,46 @@ class StraddleEngine:
             expiry=now.date(),
             lot_size=leg.quantity,
         )
+        is_live = self.settings.trade_mode == "LIVE"
         if self.settings.exit_order_type == "MKT":
             res = self._place_market(
                 contract, exit_side, leg.quantity, exit_ltp, tag=f"exit_{reason.lower()}"
             )
         else:
             res = self._place_entry_limit(
-                contract, exit_side, leg.quantity, exit_ltp, tag=f"exit_{reason.lower()}"
+                contract,
+                exit_side,
+                leg.quantity,
+                exit_ltp,
+                tag=f"exit_{reason.lower()}",
+                poll_fill=not is_live,
             )
-        if self.settings.trade_mode == "LIVE" and not res.success:
+        if is_live and not res.success:
             self._log(
                 f"[LIVE EXIT FAILED] {leg.trading_symbol} ({reason}, {self.settings.exit_order_type}): "
-                f"{res.error or 'Order rejected or no order ID returned'}"
+                f"{res.message or 'Order rejected or no order ID returned'}"
             )
             return
         fill_px = res.avg_price if (res.success and res.avg_price > 0) else exit_ltp
+        if is_live and self.settings.exit_order_type != "MKT":
+            ok_fill, avg_px, fill_state, fill_reason = self.kotak.wait_and_chase_limit_order(
+                order_id=res.order_id,
+                exchange_segment=leg.exchange_segment,
+                token=leg.token,
+                transaction_type=exit_side,
+                quantity=leg.quantity,
+                fallback_ltp=exit_ltp,
+                max_wait_sec=3.0,
+            )
+            if not ok_fill:
+                leg.exit_order_id = res.order_id
+                self._log(
+                    f"[LIVE EXIT {fill_state}] {leg.trading_symbol} (Ord: {res.order_id}): "
+                    f"{fill_reason or 'Check Kotak order book'}"
+                )
+                return
+            if avg_px > 0:
+                fill_px = avg_px
         leg.status = "EXITED"
         leg.exit_time = now.strftime("%H:%M:%S")
         leg.exit_price = fill_px
